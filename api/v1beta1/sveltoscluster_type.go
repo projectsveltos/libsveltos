@@ -207,7 +207,8 @@ type OIDCWorkloadIdentityConfig struct {
 
 	// SecretRef references a Secret in the management cluster containing the client
 	// credentials, under the keys "client_id" and "client_secret".
-	// If Namespace is omitted, the cluster's namespace is used.
+	// The Secret must be in the SveltosCluster's namespace. If Namespace is omitted, the
+	// cluster's namespace is used; any other namespace is refused.
 	SecretRef corev1.SecretReference `json:"secretRef"`
 
 	// Scopes is the list of OAuth2 scopes to request alongside the client credentials

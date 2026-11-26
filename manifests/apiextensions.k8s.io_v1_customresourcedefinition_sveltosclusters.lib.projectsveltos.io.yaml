@@ -677,7 +677,8 @@ spec:
                         description: |-
                           SecretRef references a Secret in the management cluster containing the client
                           credentials, under the keys "client_id" and "client_secret".
-                          If Namespace is omitted, the cluster's namespace is used.
+                          The Secret must be in the SveltosCluster's namespace. If Namespace is omitted, the
+                          cluster's namespace is used; any other namespace is refused.
                         properties:
                           name:
                             description: name is unique within a namespace to reference
