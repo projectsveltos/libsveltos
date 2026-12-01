@@ -108,7 +108,7 @@ func renderClusterTemplate(ctx context.Context, c client.Client,
 
 	templateName := getTemplateName(clusterNamespace, clusterName, string(clusterType))
 
-	tmpl, err := htmltemplate.New(templateName).Option("missingkey=error").Funcs(ExtraFuncMap()).Parse(rawTemplate)
+	tmpl, err := htmltemplate.New(templateName).Option("missingkey=error").Funcs(SandboxedExtraFuncMap()).Parse(rawTemplate)
 	if err != nil {
 		return "", err
 	}
@@ -139,7 +139,7 @@ func RenderClusterTemplateText(ctx context.Context, c client.Client,
 
 	templateName := getTemplateName(clusterNamespace, clusterName, string(clusterType))
 
-	tmpl, err := texttemplate.New(templateName).Option("missingkey=error").Funcs(ExtraFuncMap()).Parse(rawTemplate)
+	tmpl, err := texttemplate.New(templateName).Option("missingkey=error").Funcs(SandboxedExtraFuncMap()).Parse(rawTemplate)
 	if err != nil {
 		return "", err
 	}
