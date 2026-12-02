@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	utilkubeconfig "sigs.k8s.io/cluster-api/util/kubeconfig"
@@ -56,16 +55,10 @@ func GetCAPIKubernetesRestConfig(ctx context.Context, logger logr.Logger, c clie
 		return nil, err
 	}
 
-	kubeconfig, closer, err := CreateKubeconfig(logger, kubeconfigContent)
+	config, err := restConfigFromKubeconfig(kubeconfigContent)
 	if err != nil {
+		logger.Error(err, "failed to build rest config from kubeconfig")
 		return nil, err
-	}
-	defer closer()
-
-	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
-	if err != nil {
-		logger.Error(err, "BuildConfigFromFlags")
-		return nil, errors.Wrap(err, "BuildConfigFromFlags")
 	}
 
 	applyRestConfigLimits(config)
@@ -143,16 +136,10 @@ func GetSveltosKubernetesRestConfig(ctx context.Context, logger logr.Logger, c c
 		return nil, err
 	}
 
-	kubeconfig, closer, err := CreateKubeconfig(logger, kubeconfigContent)
+	config, err := restConfigFromKubeconfig(kubeconfigContent)
 	if err != nil {
+		logger.Error(err, "failed to build rest config from kubeconfig")
 		return nil, err
-	}
-	defer closer()
-
-	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
-	if err != nil {
-		logger.Error(err, "BuildConfigFromFlags")
-		return nil, errors.Wrap(err, "BuildConfigFromFlags")
 	}
 
 	applyRestConfigLimits(config)
@@ -374,7 +361,11 @@ func isCAPIClusterReady(capiCluster *clusterv1.Cluster) bool {
 	return false
 }
 
-// CreateKubeconfig creates a temporary file with the Kubeconfig to access CAPI cluster
+// CreateKubeconfig creates a temporary file with the Kubeconfig to access CAPI cluster.
+//
+// Deprecated: building a client from a kubeconfig file makes client-go read any file the kubeconfig
+// names (tokenFile, client-key, ...) and run any command it names (exec). This package no longer
+// uses it: the rest.Config functions of this package parse and validate the content in memory.
 func CreateKubeconfig(logger logr.Logger, kubeconfigContent []byte) (fileName string, closer func(), err error) {
 	var tmpfile *os.File
 	tmpfile, err = os.CreateTemp("", "kubeconfig")

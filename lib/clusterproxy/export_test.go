@@ -32,6 +32,8 @@ const (
 
 var (
 	IsSveltosClusterInPullMode = isSveltosClusterInPullMode
+
+	RestConfigFromKubeconfig = restConfigFromKubeconfig
 )
 
 // StoreTestWiCache inserts a pre-built entry into the workload identity cache, hashed from wi
