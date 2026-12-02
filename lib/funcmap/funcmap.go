@@ -57,8 +57,20 @@ func HasTextTemplateAnnotation(annotations map[string]string) bool {
 	return ok
 }
 
-// SveltosFuncMap returns an aggregated template function map. Currently (custom functions + sprig)
-func SveltosFuncMap(useTextTemplate bool) template.FuncMap {
+// hostFunctions are the sprig functions that reach the host the template is
+// rendered on: env and expandenv read the process environment, getHostByName
+// performs a DNS lookup. They are removed from the function map.
+// The other non hermetic sprig functions (now, date, uuidv4, rand*) only
+// produce values and stay available.
+var (
+	hostFunctions = []string{"env", "expandenv", "getHostByName"}
+)
+
+// SveltosSandboxedFuncMap returns the aggregated template function map (custom functions + sprig)
+// without the functions that reach the host the template is rendered on (env, expandenv, getHostByName).
+// Templates are rendered by Sveltos controllers: whoever writes a template must not be able to read the
+// environment of the controller or resolve names from its network. This is the only function map exposed.
+func SveltosSandboxedFuncMap(useTextTemplate bool) template.FuncMap {
 	funcMap := sprig.FuncMap()
 	if useTextTemplate {
 		funcMap = sprig.TxtFuncMap()
@@ -77,6 +89,10 @@ func SveltosFuncMap(useTextTemplate bool) template.FuncMap {
 
 	for k, v := range extraFuncs {
 		funcMap[k] = v
+	}
+
+	for _, name := range hostFunctions {
+		delete(funcMap, name)
 	}
 
 	return funcMap

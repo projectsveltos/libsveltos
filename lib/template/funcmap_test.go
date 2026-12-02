@@ -29,7 +29,7 @@ const (
 )
 
 var _ = Describe("FuncMap", func() {
-	funcMap := template.ExtraFuncMap()
+	funcMap := template.SandboxedExtraFuncMap()
 
 	It("registers all the expected function names", func() {
 		for _, name := range []string{

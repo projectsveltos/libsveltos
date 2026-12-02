@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"text/template"
 
+	"github.com/Masterminds/sprig/v3"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -57,8 +58,8 @@ var _ = Describe("SveltosSandboxedFuncMap", func() {
 	It("cannot read the environment", func() {
 		GinkgoT().Setenv(testEnvVar, "secret")
 
-		// SveltosFuncMap still exposes env
-		out, err := render(funcmap.SveltosFuncMap(true), `{{ env "`+testEnvVar+`" }}`)
+		// sprig itself still exposes env
+		out, err := render(sprig.TxtFuncMap(), `{{ env "`+testEnvVar+`" }}`)
 		Expect(err).To(BeNil())
 		Expect(out).To(Equal("secret"))
 
@@ -92,9 +93,9 @@ var _ = Describe("SveltosSandboxedFuncMap", func() {
 		Expect(out).To(Equal("A36"))
 	})
 
-	It("does not alter the map returned by SveltosFuncMap", func() {
+	It("does not alter the sprig function map", func() {
 		_ = funcmap.SveltosSandboxedFuncMap(true)
-		funcMap := funcmap.SveltosFuncMap(true)
+		funcMap := sprig.TxtFuncMap()
 		for _, name := range hostFunctionNames {
 			Expect(funcMap).To(HaveKey(name), name)
 		}
