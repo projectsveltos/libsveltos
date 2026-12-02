@@ -32,7 +32,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/annotations"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -150,16 +149,10 @@ func getKubernetesRestConfigForAdmin(ctx context.Context, c client.Client,
 		return nil, err
 	}
 
-	kubeconfig, closer, err := CreateKubeconfig(logger, kubeconfigContent)
+	config, err := restConfigFromKubeconfig(kubeconfigContent)
 	if err != nil {
+		logger.Error(err, "failed to build rest config from kubeconfig")
 		return nil, err
-	}
-	defer closer()
-
-	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
-	if err != nil {
-		logger.Error(err, "BuildConfigFromFlags")
-		return nil, errors.Wrap(err, "BuildConfigFromFlags")
 	}
 
 	applyRestConfigLimits(config)
