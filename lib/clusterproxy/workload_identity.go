@@ -168,6 +168,12 @@ func getWorkloadIdentityRestConfig(
 
 	key := wiCacheKey(clusterNamespace, clusterName)
 
+	// Checked before the cache: a host that is not allowed must never be reached, even
+	// when a rest.Config for it was cached before the allow-list was set.
+	if err := validateWorkloadIdentityHosts(wi); err != nil {
+		return nil, err
+	}
+
 	specHash, err := workloadIdentityConfigHash(wi)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to hash workload identity config")
@@ -426,7 +432,11 @@ const (
 )
 
 // getOIDCCredentials fetches client_id and client_secret from the referenced Secret.
-// If secretRef.Namespace is empty, clusterNamespace is used.
+// If secretRef.Namespace is empty, clusterNamespace is used. When
+// SetOIDCSecretSameNamespaceOnly is enabled, a Secret in any other namespace is refused: the
+// controller reads it with its own permissions and sends its content to oidc.tokenURL, so
+// honoring it would let whoever can create a SveltosCluster in one namespace read client
+// credentials stored in another.
 func getOIDCCredentials(
 	ctx context.Context,
 	c client.Client,
@@ -438,6 +448,12 @@ func getOIDCCredentials(
 	namespace := secretRef.Namespace
 	if namespace == "" {
 		namespace = clusterNamespace
+	}
+
+	if oidcSecretSameNamespaceOnly.Load() && namespace != clusterNamespace {
+		return "", "", fmt.Errorf(
+			"OIDC credentials secret %s/%s must be in the SveltosCluster namespace %s",
+			namespace, secretRef.Name, clusterNamespace)
 	}
 
 	secret := &corev1.Secret{}
