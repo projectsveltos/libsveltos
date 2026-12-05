@@ -49,6 +49,8 @@ type Options struct {
 	Annotations            map[string]string
 	RequestorHash          []byte
 	ServiceAccount         types.NamespacedName
+	// ManagedClusterServiceAccountNamespace is the namespace of the ServiceAccount in the managed cluster
+	ManagedClusterServiceAccountNamespace string
 }
 
 type Option func(*Options)
@@ -208,6 +210,14 @@ func WithServiceAccount(namespace, name string) Option {
 	}
 }
 
+// WithManagedClusterServiceAccountNamespace sets the namespace, in the managed cluster, of the
+// ServiceAccount to impersonate. Used along with WithServiceAccount.
+func WithManagedClusterServiceAccountNamespace(namespace string) Option {
+	return func(args *Options) {
+		args.ManagedClusterServiceAccountNamespace = namespace
+	}
+}
+
 func applySetters(confGroup *libsveltosv1beta1.ConfigurationGroup, setters ...Option,
 ) *libsveltosv1beta1.ConfigurationGroup {
 
@@ -259,6 +269,7 @@ func applySetters(confGroup *libsveltosv1beta1.ConfigurationGroup, setters ...Op
 	confGroup.Spec.RequestorHash = c.RequestorHash
 	confGroup.Spec.ServiceAccountNamespace = c.ServiceAccount.Namespace
 	confGroup.Spec.ServiceAccountName = c.ServiceAccount.Name
+	confGroup.Spec.ManagedClusterServiceAccountNamespace = c.ManagedClusterServiceAccountNamespace
 
 	return confGroup
 }

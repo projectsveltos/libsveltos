@@ -235,6 +235,81 @@ func GetServiceAccountNameInManagedCluster(namespace, name string) string {
 	return fmt.Sprintf("%s--%s", namespace, name)
 }
 
+// GetManagedClusterServiceAccountNamespace returns the namespace, in the managed clusters, where the
+// ServiceAccount for roleRequest is created. If the RoleRequest does not set one, defaultNamespace
+// (the Sveltos namespace) is returned.
+func GetManagedClusterServiceAccountNamespace(roleRequest *libsveltosv1beta1.RoleRequest,
+	defaultNamespace string) string {
+
+	if roleRequest.Spec.ManagedClusterServiceAccountNamespace != "" {
+		return roleRequest.Spec.ManagedClusterServiceAccountNamespace
+	}
+	return defaultNamespace
+}
+
+// GetServiceAccountNamespaceInManagedCluster returns the namespace, in cluster, of the ServiceAccount
+// representing the tenant admin serviceAccountNamespace/serviceAccountName (a ServiceAccount in the
+// management cluster).
+// The namespace is the one of a RoleRequest for that tenant admin which is currently deployed (status is
+// Provisioning or Provisioned) in cluster. RoleRequests reporting a failure for cluster, including the ones
+// asking for a namespace different from the one already in use, are ignored.
+// If multiple RoleRequests are deployed, the oldest one is used.
+// If none is deployed, defaultNamespace (the Sveltos namespace) is returned.
+func GetServiceAccountNamespaceInManagedCluster(ctx context.Context, c client.Client,
+	cluster *corev1.ObjectReference, serviceAccountNamespace, serviceAccountName, defaultNamespace string,
+) (string, error) {
+
+	roleRequestList := &libsveltosv1beta1.RoleRequestList{}
+	if err := c.List(ctx, roleRequestList); err != nil {
+		return "", err
+	}
+
+	var oldest *libsveltosv1beta1.RoleRequest
+	for i := range roleRequestList.Items {
+		rr := &roleRequestList.Items[i]
+		if rr.Spec.ServiceAccountNamespace != serviceAccountNamespace ||
+			rr.Spec.ServiceAccountName != serviceAccountName {
+
+			continue
+		}
+		if !isDeployedInCluster(rr, cluster) {
+			continue
+		}
+		if oldest == nil || isOlder(rr, oldest) {
+			oldest = rr
+		}
+	}
+
+	if oldest == nil {
+		return defaultNamespace, nil
+	}
+	return GetManagedClusterServiceAccountNamespace(oldest, defaultNamespace), nil
+}
+
+// isDeployedInCluster returns true if roleRequest is being deployed or is deployed in cluster
+func isDeployedInCluster(roleRequest *libsveltosv1beta1.RoleRequest, cluster *corev1.ObjectReference) bool {
+	for i := range roleRequest.Status.ClusterInfo {
+		cInfo := &roleRequest.Status.ClusterInfo[i]
+		if cInfo.Cluster.Namespace != cluster.Namespace ||
+			cInfo.Cluster.Name != cluster.Name ||
+			cInfo.Cluster.APIVersion != cluster.APIVersion ||
+			cInfo.Cluster.Kind != cluster.Kind {
+
+			continue
+		}
+		return cInfo.Status == libsveltosv1beta1.SveltosStatusProvisioning ||
+			cInfo.Status == libsveltosv1beta1.SveltosStatusProvisioned
+	}
+	return false
+}
+
+func isOlder(a, b *libsveltosv1beta1.RoleRequest) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return a.Name < b.Name
+}
+
 func getSha256(text string) string {
 	h := sha256.New()
 	h.Write([]byte(text))

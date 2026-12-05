@@ -61,6 +61,12 @@ const (
 	// to indicate which admin (represented by a ServiceAccount) is creating it (service account namespace).
 	// ServiceAccountNamespaceLabel used along with RoleRequest is Sveltos solution for multi tenancy.
 	ServiceAccountNamespaceLabel = "projectsveltos.io/serviceaccount-namespace"
+
+	// ManagedClusterServiceAccountNamespaceAnnotation is set by Sveltos on resources (EventSource/HealthCheck/...)
+	// it deploys in a managed cluster on behalf of a tenant admin (see ServiceAccountNameLabel).
+	// Its value is the namespace, in that managed cluster, of the ServiceAccount representing the tenant admin.
+	// If not set, the Sveltos namespace is assumed.
+	ManagedClusterServiceAccountNamespaceAnnotation = "projectsveltos.io/managed-cluster-serviceaccount-namespace"
 )
 
 // ReferencedResourceKind is a string representation of allowed kind of resources
