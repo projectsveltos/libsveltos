@@ -57,6 +57,19 @@ type RoleRequestSpec struct {
 	// ServiceAccountNamespace is the name of the ServiceAccount representing a tenant admin
 	// for which those permissions are requested
 	ServiceAccountNamespace string `json:"serviceAccountNamespace"`
+
+	// ManagedClusterServiceAccountNamespace is the namespace, in each matching managed cluster,
+	// where the ServiceAccount representing the tenant admin is created.
+	// If not set, the Sveltos namespace is used.
+	// The namespace is created if it does not exist. If it already exists, it is used as is.
+	// For a given tenant admin (ServiceAccountNamespace/ServiceAccountName) and managed cluster,
+	// all RoleRequests matching that cluster must resolve to the same namespace. The first
+	// RoleRequest deployed in a cluster decides it; any RoleRequest asking for a different
+	// namespace reports a failure for that cluster.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +optional
+	ManagedClusterServiceAccountNamespace string `json:"managedClusterServiceAccountNamespace,omitempty"`
 }
 
 // RoleRequestStatus defines the status of RoleRequest

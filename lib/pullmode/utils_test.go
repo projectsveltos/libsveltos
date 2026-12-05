@@ -227,6 +227,35 @@ var _ = Describe("Utils for pullmode APIs", func() {
 
 	})
 
+	It("createConfigurationGroup sets the ServiceAccount, including its namespace in the managed cluster", func() {
+		clusterNamespace := randomString()
+		clusterName := randomString()
+		requestorKind := randomString()
+		requestorName := randomString()
+		requestorFeature := randomString()
+		saNamespace := randomString()
+		saName := randomString()
+		managedClusterSANamespace := randomString()
+
+		createNamespace(clusterNamespace)
+
+		labels := pullmode.GetConfigurationGroupLabels(clusterName, requestorKind, requestorFeature)
+
+		name := randomString()
+
+		Expect(pullmode.CreateConfigurationGroup(context.TODO(), k8sClient, clusterNamespace, name, requestorName,
+			getBundles(), labels, libsveltosv1beta1.ActionDeploy,
+			pullmode.WithServiceAccount(saNamespace, saName),
+			pullmode.WithManagedClusterServiceAccountNamespace(managedClusterSANamespace))).To(Succeed())
+
+		currentConfigGroup := &libsveltosv1beta1.ConfigurationGroup{}
+		Expect(k8sClient.Get(context.TODO(), types.NamespacedName{Namespace: clusterNamespace, Name: name},
+			currentConfigGroup)).To(Succeed())
+		Expect(currentConfigGroup.Spec.ServiceAccountNamespace).To(Equal(saNamespace))
+		Expect(currentConfigGroup.Spec.ServiceAccountName).To(Equal(saName))
+		Expect(currentConfigGroup.Spec.ManagedClusterServiceAccountNamespace).To(Equal(managedClusterSANamespace))
+	})
+
 	It("createConfigurationGroup creates ConfigurationGroup", func() {
 		clusterNamespace := randomString()
 		clusterName := randomString()

@@ -3,6 +3,7 @@ package roles_test
 import (
 	"context"
 	"reflect"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -466,5 +467,109 @@ var _ = Describe("Roles", func() {
 		list, err := roles.ListSecrets(context.TODO(), c)
 		Expect(err).To(BeNil())
 		Expect(len(list)).To(Equal(expectedSecret))
+	})
+
+	It("GetManagedClusterServiceAccountNamespace returns the namespace set in the RoleRequest or the default", func() {
+		defaultNamespace := randomString()
+
+		roleRequest := &libsveltosv1beta1.RoleRequest{}
+		Expect(roles.GetManagedClusterServiceAccountNamespace(roleRequest, defaultNamespace)).To(Equal(defaultNamespace))
+
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = randomString()
+		Expect(roles.GetManagedClusterServiceAccountNamespace(roleRequest, defaultNamespace)).To(
+			Equal(roleRequest.Spec.ManagedClusterServiceAccountNamespace))
+	})
+
+	Context("GetServiceAccountNamespaceInManagedCluster", func() {
+		var (
+			cluster                 *corev1.ObjectReference
+			serviceAccountNamespace string
+			serviceAccountName      string
+			defaultNamespace        string
+		)
+
+		BeforeEach(func() {
+			cluster = &corev1.ObjectReference{
+				Namespace:  randomString(),
+				Name:       randomString(),
+				APIVersion: libsveltosv1beta1.GroupVersion.String(),
+				Kind:       libsveltosv1beta1.SveltosClusterKind,
+			}
+			serviceAccountNamespace = randomString()
+			serviceAccountName = randomString()
+			defaultNamespace = randomString()
+		})
+
+		newRoleRequest := func(managedClusterNamespace string, status libsveltosv1beta1.SveltosFeatureStatus,
+			age time.Duration) *libsveltosv1beta1.RoleRequest {
+
+			return &libsveltosv1beta1.RoleRequest{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              randomString(),
+					CreationTimestamp: metav1.NewTime(time.Now().Add(-age)),
+				},
+				Spec: libsveltosv1beta1.RoleRequestSpec{
+					ServiceAccountNamespace:               serviceAccountNamespace,
+					ServiceAccountName:                    serviceAccountName,
+					ManagedClusterServiceAccountNamespace: managedClusterNamespace,
+				},
+				Status: libsveltosv1beta1.RoleRequestStatus{
+					ClusterInfo: []libsveltosv1beta1.ClusterInfo{
+						{Cluster: *cluster, Status: status},
+					},
+				},
+			}
+		}
+
+		resolve := func(objects ...client.Object) string {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+			namespace, err := roles.GetServiceAccountNamespaceInManagedCluster(context.TODO(), c, cluster,
+				serviceAccountNamespace, serviceAccountName, defaultNamespace)
+			Expect(err).To(BeNil())
+			return namespace
+		}
+
+		It("returns the default namespace when no RoleRequest exists", func() {
+			Expect(resolve()).To(Equal(defaultNamespace))
+		})
+
+		It("returns the namespace of a provisioned RoleRequest", func() {
+			roleRequest := newRoleRequest("coke", libsveltosv1beta1.SveltosStatusProvisioned, time.Hour)
+			Expect(resolve(roleRequest)).To(Equal("coke"))
+		})
+
+		It("returns the namespace of a RoleRequest being provisioned", func() {
+			roleRequest := newRoleRequest("coke", libsveltosv1beta1.SveltosStatusProvisioning, time.Hour)
+			Expect(resolve(roleRequest)).To(Equal("coke"))
+		})
+
+		It("returns the default namespace when the deployed RoleRequest does not set one", func() {
+			roleRequest := newRoleRequest("", libsveltosv1beta1.SveltosStatusProvisioned, time.Hour)
+			Expect(resolve(roleRequest)).To(Equal(defaultNamespace))
+		})
+
+		It("ignores a RoleRequest that failed in the cluster", func() {
+			failed := newRoleRequest("pepsi", libsveltosv1beta1.SveltosStatusFailed, 2*time.Hour)
+			deployed := newRoleRequest("coke", libsveltosv1beta1.SveltosStatusProvisioned, time.Hour)
+			Expect(resolve(failed, deployed)).To(Equal("coke"))
+		})
+
+		It("ignores RoleRequests deployed in another cluster", func() {
+			roleRequest := newRoleRequest("coke", libsveltosv1beta1.SveltosStatusProvisioned, time.Hour)
+			roleRequest.Status.ClusterInfo[0].Cluster.Name = randomString()
+			Expect(resolve(roleRequest)).To(Equal(defaultNamespace))
+		})
+
+		It("ignores RoleRequests for another tenant admin", func() {
+			roleRequest := newRoleRequest("coke", libsveltosv1beta1.SveltosStatusProvisioned, time.Hour)
+			roleRequest.Spec.ServiceAccountName = randomString()
+			Expect(resolve(roleRequest)).To(Equal(defaultNamespace))
+		})
+
+		It("uses the oldest RoleRequest when more than one is deployed", func() {
+			newer := newRoleRequest("pepsi", libsveltosv1beta1.SveltosStatusProvisioned, time.Hour)
+			older := newRoleRequest("coke", libsveltosv1beta1.SveltosStatusProvisioned, 2*time.Hour)
+			Expect(resolve(newer, older)).To(Equal("coke"))
+		})
 	})
 })

@@ -273,6 +273,12 @@ type ConfigurationGroupSpec struct {
 	// The ServiceAccount must exist in the managed cluster.
 	// +optional
 	ServiceAccountNamespace string `json:"serviceAccountNamespace,omitempty"`
+
+	// ManagedClusterServiceAccountNamespace is the namespace, in the managed cluster, where the
+	// ServiceAccount to impersonate lives. If empty, the namespace where the Sveltos-applier
+	// is deployed is used.
+	// +optional
+	ManagedClusterServiceAccountNamespace string `json:"managedClusterServiceAccountNamespace,omitempty"`
 }
 
 type ConfigurationGroupStatus struct {
