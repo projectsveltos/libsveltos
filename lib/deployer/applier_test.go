@@ -970,3 +970,79 @@ metadata:
 		Expect(requeue).To(BeFalse())
 	})
 })
+
+var _ = Describe("UpdateResourceWithFieldManager", func() {
+	const (
+		podSecurityEnforceLabel = "pod-security.kubernetes.io/enforce"
+		privilegedLevel         = "privileged"
+	)
+
+	newNamespace := func(name string, labels map[string]string) *unstructured.Unstructured {
+		ns := &unstructured.Unstructured{}
+		ns.SetAPIVersion(corev1.SchemeGroupVersion.String())
+		ns.SetKind("Namespace")
+		ns.SetName(name)
+		ns.SetLabels(labels)
+		return ns
+	}
+
+	It("UpdateResource applies with ApplyPatchFieldManager", func() {
+		name := randomString()
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+
+		ns := newNamespace(name, map[string]string{podSecurityEnforceLabel: privilegedLevel})
+		dr, err := k8s_utils.GetDynamicResourceInterface(testEnv.Config, ns.GroupVersionKind(), "")
+		Expect(err).To(BeNil())
+
+		_, err = deployer.UpdateResource(context.TODO(), dr, false, false, false, nil, ns, nil, logger)
+		Expect(err).To(BeNil())
+
+		current, err := dr.Get(context.TODO(), name, metav1.GetOptions{})
+		Expect(err).To(BeNil())
+		managers := map[string]bool{}
+		for _, entry := range current.GetManagedFields() {
+			managers[entry.Manager] = true
+		}
+		Expect(managers).To(HaveKey(deployer.ApplyPatchFieldManager))
+	})
+
+	It("applying a Namespace with a distinct field manager keeps the labels set by another manager", func() {
+		name := randomString()
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+
+		profileNamespace := newNamespace(name, map[string]string{podSecurityEnforceLabel: privilegedLevel})
+		dr, err := k8s_utils.GetDynamicResourceInterface(testEnv.Config, profileNamespace.GroupVersionKind(), "")
+		Expect(err).To(BeNil())
+
+		// What a ClusterProfile managing the Namespace does
+		_, err = deployer.UpdateResource(context.TODO(), dr, false, false, false, nil, profileNamespace, nil, logger)
+		Expect(err).To(BeNil())
+
+		// What the agent deployment does: the Namespace of the manifest has no labels
+		_, err = deployer.UpdateResourceWithFieldManager(context.TODO(), dr, deployer.AgentNamespaceFieldManager,
+			false, false, false, nil, newNamespace(name, nil), nil, logger)
+		Expect(err).To(BeNil())
+
+		current, err := dr.Get(context.TODO(), name, metav1.GetOptions{})
+		Expect(err).To(BeNil())
+		Expect(current.GetLabels()).To(HaveKeyWithValue(podSecurityEnforceLabel, privilegedLevel))
+	})
+
+	It("applying a Namespace with the same field manager removes the labels it no longer sets", func() {
+		name := randomString()
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+
+		profileNamespace := newNamespace(name, map[string]string{podSecurityEnforceLabel: privilegedLevel})
+		dr, err := k8s_utils.GetDynamicResourceInterface(testEnv.Config, profileNamespace.GroupVersionKind(), "")
+		Expect(err).To(BeNil())
+
+		_, err = deployer.UpdateResource(context.TODO(), dr, false, false, false, nil, profileNamespace, nil, logger)
+		Expect(err).To(BeNil())
+		_, err = deployer.UpdateResource(context.TODO(), dr, false, false, false, nil, newNamespace(name, nil), nil, logger)
+		Expect(err).To(BeNil())
+
+		current, err := dr.Get(context.TODO(), name, metav1.GetOptions{})
+		Expect(err).To(BeNil())
+		Expect(current.GetLabels()).ToNot(HaveKey(podSecurityEnforceLabel))
+	})
+})
