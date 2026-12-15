@@ -56,6 +56,14 @@ import (
 const (
 	ReasonLabel = "projectsveltos.io/reason"
 
+	// ApplyPatchFieldManager is the server side apply field manager used for the resources a
+	// ClusterProfile/Profile deploys.
+	ApplyPatchFieldManager = "application/apply-patch"
+	// AgentNamespaceFieldManager is the server side apply field manager used to apply the Namespace
+	// of the Sveltos agents. It differs from ApplyPatchFieldManager so that applying the Namespace of the
+	// agent manifests, which has no labels, does not remove labels a ClusterProfile set on the same Namespace.
+	AgentNamespaceFieldManager = "sveltos/agent-namespace"
+
 	recreateDeletePollInterval = 2 * time.Second
 	recreateDeletePollTimeout  = time.Minute
 
@@ -578,9 +586,22 @@ func UpdateResource(ctx context.Context, dr dynamic.ResourceInterface, isDriftDe
 	driftExclusions []libsveltosv1beta1.DriftExclusion, object *unstructured.Unstructured, subresources []string,
 	logger logr.Logger) (*unstructured.Unstructured, error) {
 
+	return UpdateResourceWithFieldManager(ctx, dr, ApplyPatchFieldManager, isDriftDetection, isDryRun, forceRecreate,
+		driftExclusions, object, subresources, logger)
+}
+
+// UpdateResourceWithFieldManager is UpdateResource, with the server side apply field manager chosen by the caller.
+// The apply is forced, so with the same field manager the fields the manager owns on the object and are not
+// in object are removed. A caller that applies an object another actor also manages (for instance the
+// Namespace Sveltos agents are deployed in, which a ClusterProfile may manage as well) must use a distinct
+// field manager.
+func UpdateResourceWithFieldManager(ctx context.Context, dr dynamic.ResourceInterface, fieldManager string,
+	isDriftDetection, isDryRun, forceRecreate bool, driftExclusions []libsveltosv1beta1.DriftExclusion,
+	object *unstructured.Unstructured, subresources []string, logger logr.Logger) (*unstructured.Unstructured, error) {
+
 	forceConflict := true
 	options := metav1.PatchOptions{
-		FieldManager: "application/apply-patch",
+		FieldManager: fieldManager,
 		Force:        &forceConflict,
 	}
 
