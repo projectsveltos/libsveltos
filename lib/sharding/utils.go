@@ -18,6 +18,7 @@ package sharding
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -83,23 +84,16 @@ func RegisterClusterShard(ctx context.Context, c client.Client, component libsve
 		return false, err
 	}
 
-	if cm.Data == nil {
-		cm.Data = map[string]string{}
-	}
-
 	clusterId := fmt.Sprintf("%s-%s-%s", clusterType, clusterNamespace, clusterName)
 	currentShard, ok := cm.Data[clusterId]
 	if !ok {
 		// First time we track cluster:shard pair
-
-		cm.Data[clusterId] = shard
-		return false, updateConfigMap(ctx, c, cm)
+		return false, setClusterShard(ctx, c, cm, clusterId, shard)
 	}
 
 	if currentShard != shard {
 		// Cluster shard has changed
-		cm.Data[clusterId] = shard
-		return true, updateConfigMap(ctx, c, cm)
+		return true, setClusterShard(ctx, c, cm, clusterId, shard)
 	}
 
 	// Cluster shard has not changed
@@ -125,8 +119,7 @@ func UnregisterClusterShard(ctx context.Context, c client.Client, component libs
 		return nil
 	}
 
-	delete(cm.Data, clusterId)
-	return updateConfigMap(ctx, c, cm)
+	return removeClusterShard(ctx, c, cm, clusterId)
 }
 
 const (
@@ -168,9 +161,47 @@ func createConfigMap(ctx context.Context, c client.Client, component libsveltosv
 	}
 
 	err := c.Create(ctx, cm)
+	if apierrors.IsAlreadyExists(err) {
+		// Another worker created it in the meantime. That is not a failure: use that one.
+		err = c.Get(ctx, types.NamespacedName{Namespace: sveltosNamespace, Name: name}, cm)
+	}
+
 	return cm, err
 }
 
-func updateConfigMap(ctx context.Context, c client.Client, cm *corev1.ConfigMap) error {
-	return c.Update(ctx, cm)
+// setClusterShard records the shard of a cluster in the ConfigMap.
+// Only the entry of this cluster is sent, as a merge patch. The ConfigMap is shared by all the workers,
+// each tracking a different cluster. An Update would carry the resourceVersion read earlier and fail
+// with a conflict whenever any other worker changed the ConfigMap in between. A patch is applied by the
+// API server to the current object, so concurrent changes to other entries are never lost nor rejected.
+func setClusterShard(ctx context.Context, c client.Client, cm *corev1.ConfigMap,
+	clusterId, shard string) error {
+
+	return patchClusterShardEntry(ctx, c, cm, clusterId, &shard)
+}
+
+// removeClusterShard removes the entry of a cluster from the ConfigMap, with a merge patch for the reasons
+// given in setClusterShard. Removing an entry that is already gone is not an error.
+func removeClusterShard(ctx context.Context, c client.Client, cm *corev1.ConfigMap, clusterId string) error {
+	return patchClusterShardEntry(ctx, c, cm, clusterId, nil)
+}
+
+// patchClusterShardEntry sets (shard not nil) or removes (shard nil) one entry of the ConfigMap.
+// The patch is built by hand and not computed with client.MergeFrom. MergeFrom diffs what was read
+// against the modified object: if the entry removed was the last one seen, Data becomes empty, is
+// omitted from the JSON, and the diff is {"data":null}, which would also delete the entries other
+// workers added after the read.
+func patchClusterShardEntry(ctx context.Context, c client.Client, cm *corev1.ConfigMap,
+	clusterId string, shard *string) error {
+
+	// In a JSON merge patch a null value removes the key
+	patch := map[string]map[string]*string{
+		"data": {clusterId: shard},
+	}
+	patchData, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+
+	return c.Patch(ctx, cm, client.RawPatch(types.MergePatchType, patchData))
 }
