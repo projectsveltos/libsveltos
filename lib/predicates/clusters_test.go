@@ -270,6 +270,73 @@ var _ = Describe("ClusterProfile Predicates: SvelotsClusterPredicates", func() {
 		result = clusterPredicate.Update(event.UpdateEvent{ObjectNew: cluster, ObjectOld: oldCluster})
 		Expect(result).To(BeFalse())
 	})
+	It("SveltosClusterSetPredicates reprocesses when sveltos Cluster connection goes down", func() {
+		clusterPredicate := predicates.SveltosClusterSetPredicates(logger)
+
+		cluster.Status.Ready = true
+		cluster.Status.ConnectionStatus = libsveltosv1beta1.ConnectionDown
+
+		oldCluster := &libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cluster.Name,
+				Namespace: cluster.Namespace,
+			},
+			Status: libsveltosv1beta1.SveltosClusterStatus{
+				Ready:            true,
+				ConnectionStatus: libsveltosv1beta1.ConnectionHealthy,
+			},
+		}
+
+		// Healthy -> Down
+		result := clusterPredicate.Update(event.UpdateEvent{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeTrue())
+
+		// Empty -> Down
+		oldCluster.Status.ConnectionStatus = ""
+		result = clusterPredicate.Update(event.UpdateEvent{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeTrue())
+	})
+	It("SveltosClusterSetPredicates does not reprocess when sveltos Cluster connection stays down", func() {
+		clusterPredicate := predicates.SveltosClusterSetPredicates(logger)
+
+		cluster.Status.Ready = true
+		cluster.Status.ConnectionStatus = libsveltosv1beta1.ConnectionDown
+
+		oldCluster := &libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cluster.Name,
+				Namespace: cluster.Namespace,
+			},
+			Status: libsveltosv1beta1.SveltosClusterStatus{
+				Ready:            true,
+				ConnectionStatus: libsveltosv1beta1.ConnectionDown,
+			},
+		}
+
+		// Down -> Down
+		result := clusterPredicate.Update(event.UpdateEvent{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeFalse())
+	})
+	It("SveltosClusterSetPredicates reprocesses when sveltos Cluster connection is not down anymore", func() {
+		clusterPredicate := predicates.SveltosClusterSetPredicates(logger)
+
+		cluster.Status.Ready = true
+		cluster.Status.ConnectionStatus = libsveltosv1beta1.ConnectionHealthy
+
+		oldCluster := &libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cluster.Name,
+				Namespace: cluster.Namespace,
+			},
+			Status: libsveltosv1beta1.SveltosClusterStatus{
+				Ready:            true,
+				ConnectionStatus: libsveltosv1beta1.ConnectionDown,
+			},
+		}
+
+		result := clusterPredicate.Update(event.UpdateEvent{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeTrue())
+	})
 	It("Update reprocesses when sveltos Cluster starts being deleted", func() {
 		clusterPredicate := predicates.SveltosClusterPredicates(logger)
 

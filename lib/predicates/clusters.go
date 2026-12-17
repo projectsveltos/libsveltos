@@ -275,3 +275,44 @@ func SveltosClusterPredicates(logger logr.Logger) predicate.Funcs {
 		},
 	}
 }
+
+// isConnectionLost returns true if the connection to the SveltosCluster was not down and it is now.
+func isConnectionLost(oldCluster, newCluster *libsveltosv1beta1.SveltosCluster) bool {
+	return oldCluster.Status.ConnectionStatus != libsveltosv1beta1.ConnectionDown &&
+		newCluster.Status.ConnectionStatus == libsveltosv1beta1.ConnectionDown
+}
+
+// SveltosClusterSetPredicates predicates for sveltos Cluster used by (Cluster)Set controllers.
+// On top of what SveltosClusterPredicates reacts to, a (Cluster)Set must also react when the
+// connection to a SveltosCluster goes down: a selected cluster which cannot be reached is
+// replaced with another healthy one. (Cluster)Profiles must not react to it, as a cluster whose
+// connection is down keeps matching its profiles (Status.Ready stays true).
+func SveltosClusterSetPredicates(logger logr.Logger) predicate.Funcs {
+	funcs := SveltosClusterPredicates(logger)
+	sharedUpdateFunc := funcs.UpdateFunc
+
+	funcs.UpdateFunc = func(e event.UpdateEvent) bool {
+		if sharedUpdateFunc(e) {
+			return true
+		}
+
+		oldCluster, ok := e.ObjectOld.(*libsveltosv1beta1.SveltosCluster)
+		if !ok || oldCluster == nil {
+			return false
+		}
+		newCluster, ok := e.ObjectNew.(*libsveltosv1beta1.SveltosCluster)
+		if !ok {
+			return false
+		}
+
+		if isConnectionLost(oldCluster, newCluster) {
+			logger.V(logs.LogVerbose).Info("Cluster connection is down.",
+				"namespace", newCluster.Namespace, "cluster", newCluster.Name)
+			return true
+		}
+
+		return false
+	}
+
+	return funcs
+}
