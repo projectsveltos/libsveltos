@@ -3170,6 +3170,11 @@ func (in *SveltosClusterSpec) DeepCopyInto(out *SveltosClusterSpec) {
 		*out = new(ActiveWindow)
 		**out = **in
 	}
+	if in.ConnectionCheckInterval != nil {
+		in, out := &in.ConnectionCheckInterval, &out.ConnectionCheckInterval
+		*out = new(metav1.Duration)
+		**out = **in
+	}
 	if in.ReadinessChecks != nil {
 		in, out := &in.ReadinessChecks, &out.ReadinessChecks
 		*out = make([]ClusterCheck, len(*in))

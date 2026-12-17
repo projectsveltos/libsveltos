@@ -307,6 +307,16 @@ type SveltosClusterSpec struct {
 	// +optional
 	ConsecutiveFailureThreshold int `json:"consecutiveFailureThreshold,omitempty"`
 
+	// ConnectionCheckInterval is how often Sveltos verifies the connection to the cluster.
+	// A cluster is declared down after ConsecutiveFailureThreshold consecutive failed checks, so
+	// the time needed to detect a cluster is down is about ConnectionCheckInterval multiplied by
+	// ConsecutiveFailureThreshold.
+	// If not specified, the connection is verified every minute.
+	// Minimum value is 5 seconds.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('5s')",message="connectionCheckInterval must be at least 5s"
+	// +optional
+	ConnectionCheckInterval *metav1.Duration `json:"connectionCheckInterval,omitempty"`
+
 	// ReadinessChecks is an optional list of custom checks to verify cluster
 	// readiness
 	// +optional
