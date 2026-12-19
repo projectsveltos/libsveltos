@@ -15,8 +15,8 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/hexops/gotextdiff v1.0.3
 	github.com/mocktools/go-smtp-mock/v2 v2.5.4
-	github.com/onsi/ginkgo/v2 v2.38.0
-	github.com/onsi/gomega v1.46.0
+	github.com/onsi/ginkgo/v2 v2.39.0
+	github.com/onsi/gomega v1.47.0
 	github.com/pkg/errors v0.9.1
 	github.com/projectsveltos/lua-utils/glua-json v0.0.0-20251212200258-2b3cdcb7c0f5
 	github.com/projectsveltos/lua-utils/glua-runes v0.0.0-20251212200258-2b3cdcb7c0f5
