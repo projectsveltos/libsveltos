@@ -17,12 +17,38 @@ limitations under the License.
 package clustercache
 
 import (
+	"time"
+
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
 
 func (m *clusterCache) GetConfigFromMap(cluster *corev1.ObjectReference) *rest.Config {
 	return m.configs[*cluster]
+}
+
+func (m *clusterCache) GetDynamicClientFromMap(cluster *corev1.ObjectReference) dynamic.Interface {
+	m.rwMux.RLock()
+	defer m.rwMux.RUnlock()
+	return m.dynamicClients[*cluster]
+}
+
+func (m *clusterCache) DiscoveryRefreshedAt(cluster *corev1.ObjectReference) time.Time {
+	m.rwMux.RLock()
+	state := m.discoveryStates[*cluster]
+	m.rwMux.RUnlock()
+	if state == nil {
+		return time.Time{}
+	}
+	return state.lastRefreshed()
+}
+
+func SetDiscoveryCacheMaxAgeForTest(d time.Duration) func() {
+	prev := discoveryCacheMaxAgeNanos.Swap(int64(d))
+	return func() {
+		discoveryCacheMaxAgeNanos.Store(prev)
+	}
 }
 
 func (m *clusterCache) GetSecretForCluster(cluster *corev1.ObjectReference) *corev1.ObjectReference {
