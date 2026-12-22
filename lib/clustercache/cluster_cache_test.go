@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,8 +33,11 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2/textlogger"
 
@@ -437,6 +442,212 @@ var _ = Describe("Clustercache", func() {
 		Eventually(func() error {
 			return remoteClient.Create(context.TODO(), widget)
 		}, 20*time.Second, time.Second).Should(Succeed())
+	})
+
+	It("GetDynamicClient caches per cluster and is evicted by RemoveCluster and RemoveSecret", func() {
+		sec := createClusterResources(cluster)
+
+		cacheMgr := clustercache.GetManager()
+		first, err := cacheMgr.GetDynamicClient(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, logger)
+		Expect(err).To(BeNil())
+		Expect(first).ToNot(BeNil())
+
+		second, err := cacheMgr.GetDynamicClient(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, logger)
+		Expect(err).To(BeNil())
+		Expect(second).To(BeIdenticalTo(first))
+
+		clusterObj := &corev1.ObjectReference{
+			Namespace:  cluster.Namespace,
+			Name:       cluster.Name,
+			Kind:       libsveltosv1beta1.SveltosClusterKind,
+			APIVersion: libsveltosv1beta1.GroupVersion.String(),
+		}
+		Expect(cacheMgr.GetDynamicClientFromMap(clusterObj)).To(BeIdenticalTo(first))
+
+		cacheMgr.RemoveCluster(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeSveltos)
+		Expect(cacheMgr.GetDynamicClientFromMap(clusterObj)).To(BeNil())
+
+		third, err := cacheMgr.GetDynamicClient(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, logger)
+		Expect(err).To(BeNil())
+		Expect(third).ToNot(BeIdenticalTo(first))
+
+		cacheMgr.RemoveSecret(&corev1.ObjectReference{
+			Namespace:  sec.Namespace,
+			Name:       sec.Name,
+			Kind:       testKindSecret,
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		})
+		Expect(cacheMgr.GetDynamicClientFromMap(clusterObj)).To(BeNil())
+	})
+
+	It("GetDynamicResourceInterface resolves newly installed CRDs, coalesces concurrent NoMatch refreshes, and refreshes on type-level 404 or max age", func() {
+		var apisCalls atomic.Int64
+		targetURL, err := url.Parse(testEnv.Config.Host)
+		Expect(err).To(BeNil())
+		transport, err := rest.TransportFor(testEnv.Config)
+		Expect(err).To(BeNil())
+
+		proxy := httputil.NewSingleHostReverseProxy(targetURL)
+		proxy.Transport = transport
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/apis" {
+				apisCalls.Add(1)
+				// Small delay so concurrent goroutines overlap inside singleflight.
+				time.Sleep(30 * time.Millisecond)
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+
+		createClusterResourcesWithServer(cluster, server.URL)
+
+		cacheMgr := clustercache.GetManager()
+		defer cacheMgr.RemoveCluster(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeSveltos)
+
+		const v1Version = "v1"
+		cmGVK := schema.GroupVersionKind{Version: v1Version, Kind: "ConfigMap"}
+		dr, err := cacheMgr.GetDynamicResourceInterface(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, cmGVK, cluster.Namespace, logger)
+		Expect(err).To(BeNil())
+
+		// Warm calls reuse cached discovery with no extra /apis sweep.
+		afterWarm := apisCalls.Load()
+		_, err = cacheMgr.GetDynamicResourceInterface(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, cmGVK, cluster.Namespace, logger)
+		Expect(err).To(BeNil())
+		Expect(apisCalls.Load()).To(Equal(afterWarm))
+
+		// Object-level 404 (missing ConfigMap) must NOT refresh discovery.
+		_, err = dr.Get(context.TODO(), "does-not-exist", metav1.GetOptions{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		Expect(apisCalls.Load()).To(Equal(afterWarm))
+
+		// Concurrent goroutines hitting NoMatch must coalesce into a single discovery refresh.
+		missingGVK := schema.GroupVersionKind{Group: "missing.example.com", Version: v1Version, Kind: "Ghost"}
+		const workers = 8
+		var ready, wg sync.WaitGroup
+		start := make(chan struct{})
+		ready.Add(workers)
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				_, lookupErr := cacheMgr.GetDynamicResourceInterface(context.TODO(), testEnv.Client, cluster.Namespace,
+					cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, missingGVK, "", logger)
+				Expect(meta.IsNoMatchError(lookupErr)).To(BeTrue())
+			}()
+		}
+		ready.Wait()
+		close(start)
+		wg.Wait()
+		Expect(apisCalls.Load() - afterWarm).To(Equal(int64(1)))
+
+		// Install a new CRD after discovery was cached: NoMatch refresh discovers it immediately.
+		group := randomString() + ".example.com"
+		crd, err := k8s_utils.GetUnstructured([]byte(fmt.Sprintf(widgetCRDTemplate, group, group)))
+		Expect(err).To(BeNil())
+		Expect(testEnv.Create(context.TODO(), crd)).To(Succeed())
+
+		widgetGVK := schema.GroupVersionKind{Group: group, Version: v1Version, Kind: "Widget"}
+		var widgetDR dynamic.ResourceInterface
+		Eventually(func() error {
+			var drErr error
+			widgetDR, drErr = cacheMgr.GetDynamicResourceInterface(context.TODO(), testEnv.Client, cluster.Namespace,
+				cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, widgetGVK, "", logger)
+			return drErr
+		}, 20*time.Second, 200*time.Millisecond).Should(Succeed())
+
+		// Delete the CRD: once the apiserver stops serving it, a type-level 404 on widgetDR
+		// triggers a discovery refresh so subsequent lookups return NoMatchError.
+		Expect(testEnv.Delete(context.TODO(), crd)).To(Succeed())
+		beforeDeleteRefresh := apisCalls.Load()
+		Eventually(func() bool {
+			_, listErr := widgetDR.List(context.TODO(), metav1.ListOptions{})
+			return apierrors.IsNotFound(listErr)
+		}, 20*time.Second, 200*time.Millisecond).Should(BeTrue())
+		Expect(apisCalls.Load()).To(BeNumerically(">", beforeDeleteRefresh))
+
+		_, err = cacheMgr.GetDynamicResourceInterface(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, widgetGVK, "", logger)
+		Expect(meta.IsNoMatchError(err)).To(BeTrue())
+
+		// Max age forces a discovery refresh once elapsed.
+		restoreMaxAge := clustercache.SetDiscoveryCacheMaxAgeForTest(20 * time.Millisecond)
+		defer restoreMaxAge()
+		beforeExpiry := apisCalls.Load()
+		time.Sleep(30 * time.Millisecond)
+		_, err = cacheMgr.GetDynamicResourceInterface(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, cmGVK, cluster.Namespace, logger)
+		Expect(err).To(BeNil())
+		Expect(apisCalls.Load()).To(BeNumerically(">", beforeExpiry))
+	})
+
+	It("StoreRestConfig allows subsequent GetMapper and GetCachedDiscoveryClient initialization", func() {
+		cacheMgr := clustercache.GetManager()
+		defer cacheMgr.RemoveCluster(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeSveltos)
+
+		cacheMgr.StoreRestConfig(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeSveltos, testEnv.Config)
+
+		mapper, err := cacheMgr.GetMapper(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, libsveltosv1beta1.ClusterTypeSveltos, logger)
+		Expect(err).To(BeNil())
+		Expect(mapper).ToNot(BeNil())
+
+		dc, err := cacheMgr.GetCachedDiscoveryClient(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, libsveltosv1beta1.ClusterTypeSveltos, logger)
+		Expect(err).To(BeNil())
+		Expect(dc).ToNot(BeNil())
+	})
+
+	It("ResetMapper and InvalidateDiscoveryClient do not deadlock when an in-flight discovery receives 401", func() {
+		inFlight := make(chan struct{}, 1)
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			select {
+			case inFlight <- struct{}{}:
+			default:
+			}
+			<-release
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer server.Close()
+
+		createClusterResourcesWithServer(cluster, server.URL)
+
+		cacheMgr := clustercache.GetManager()
+		defer cacheMgr.RemoveCluster(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeSveltos)
+
+		dc, err := cacheMgr.GetCachedDiscoveryClient(context.TODO(), testEnv.Client, cluster.Namespace,
+			cluster.Name, libsveltosv1beta1.ClusterTypeSveltos, logger)
+		Expect(err).To(BeNil())
+
+		// Start a discovery call that holds memCacheClient's internal mutex until release closes,
+		// then returns 401 so authInvalidatingTransport calls RemoveCluster (requiring rwMux.Lock).
+		discoveryDone := make(chan struct{})
+		go func() {
+			defer close(discoveryDone)
+			_, _ = dc.ServerGroups()
+		}()
+		Eventually(inFlight, 5*time.Second).Should(Receive())
+
+		resetDone := make(chan struct{})
+		go func() {
+			defer close(resetDone)
+			cacheMgr.ResetMapper(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeSveltos)
+			cacheMgr.InvalidateDiscoveryClient(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeSveltos)
+		}()
+
+		// Give ResetMapper a moment to block on dc's lock before unblocking the 401 response.
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+
+		Eventually(discoveryDone, 5*time.Second).Should(BeClosed())
+		Eventually(resetDone, 5*time.Second).Should(BeClosed())
 	})
 })
 

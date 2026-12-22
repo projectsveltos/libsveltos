@@ -26,8 +26,11 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"k8s.io/klog/v2/textlogger"
@@ -37,6 +40,7 @@ import (
 
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
+	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
@@ -74,9 +78,12 @@ type clusterCache struct {
 	configs map[corev1.ObjectReference]*rest.Config
 	// Keeps cache of clients built from configs
 	clients map[corev1.ObjectReference]client.Client
+	// Keeps cache of dynamic clients built from configs
+	dynamicClients map[corev1.ObjectReference]dynamic.Interface
 
 	mappers               map[corev1.ObjectReference]*restmapper.DeferredDiscoveryRESTMapper
 	cachedDiscoveryClient map[corev1.ObjectReference]discovery.CachedDiscoveryInterface
+	discoveryStates       map[corev1.ObjectReference]*clusterDiscoveryState
 
 	// key: cluster, value: Secret with kubeconfig
 	clusters map[corev1.ObjectReference]*corev1.ObjectReference
@@ -95,9 +102,11 @@ func GetManager() *clusterCache {
 			managerInstance = &clusterCache{
 				configs:               make(map[corev1.ObjectReference]*rest.Config),
 				clients:               make(map[corev1.ObjectReference]client.Client),
+				dynamicClients:        make(map[corev1.ObjectReference]dynamic.Interface),
 				clusters:              make(map[corev1.ObjectReference]*corev1.ObjectReference),
 				mappers:               make(map[corev1.ObjectReference]*restmapper.DeferredDiscoveryRESTMapper),
 				cachedDiscoveryClient: make(map[corev1.ObjectReference]discovery.CachedDiscoveryInterface),
+				discoveryStates:       make(map[corev1.ObjectReference]*clusterDiscoveryState),
 				secrets:               make(map[corev1.ObjectReference]*libsveltosset.Set),
 				rwMux:                 sync.RWMutex{},
 			}
@@ -119,6 +128,7 @@ func (m *clusterCache) RemoveCluster(clusterNamespace, clusterName string,
 	// Remove from cache the restConfig for this cluster
 	delete(m.configs, *cluster)
 	delete(m.clients, *cluster)
+	delete(m.dynamicClients, *cluster)
 
 	if sec, ok := m.clusters[*cluster]; ok {
 		m.updateSecretMap(sec, cluster)
@@ -129,6 +139,7 @@ func (m *clusterCache) RemoveCluster(clusterNamespace, clusterName string,
 
 	delete(m.mappers, *cluster)
 	delete(m.cachedDiscoveryClient, *cluster)
+	delete(m.discoveryStates, *cluster)
 }
 
 // RemoveSecret removes any in-memory data related to secret
@@ -145,9 +156,11 @@ func (m *clusterCache) RemoveSecret(sec *corev1.ObjectReference) {
 	for i := range clusters {
 		delete(m.configs, clusters[i])
 		delete(m.clients, clusters[i])
+		delete(m.dynamicClients, clusters[i])
 		delete(m.clusters, clusters[i])
 		delete(m.cachedDiscoveryClient, clusters[i])
 		delete(m.mappers, clusters[i])
+		delete(m.discoveryStates, clusters[i])
 	}
 }
 
@@ -297,6 +310,9 @@ func (m *clusterCache) GetKubernetesRestConfig(ctx context.Context, mgmtClient c
 		m.clusters[*cluster] = secretInfo
 		m.cachedDiscoveryClient[*cluster] = cachedDiscoveryClient
 		m.mappers[*cluster] = mapper
+		if remoteRestConfig != nil {
+			m.discoveryStates[*cluster] = &clusterDiscoveryState{}
+		}
 		v, ok := m.secrets[*secretInfo]
 		if !ok {
 			v = &libsveltosset.Set{}
@@ -323,24 +339,16 @@ func (m *clusterCache) GetMapper(ctx context.Context, mgmtClient client.Client,
 		return mapper, nil
 	}
 
-	// 2. Cache Miss: We need to initialize the config and mapper.
-	// Calling GetKubernetesRestConfig will populate m.mappers via the logic you wrote.
+	// 2. Cache Miss: initialize the cluster config, mapper and discovery client.
 	logger.V(logs.LogInfo).Info("mapper cache miss, initializing cluster config")
-	_, err := m.GetKubernetesRestConfig(ctx, mgmtClient, clusterNamespace, clusterName,
-		"", "", clusterType, logger)
+	bundle, err := m.getDynamicAndDiscovery(ctx, mgmtClient, clusterNamespace, clusterName, clusterType, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize cluster config for mapper: %w", err)
 	}
-
-	// 3. Lock again to retrieve the newly created mapper
-	m.rwMux.RLock()
-	defer m.rwMux.RUnlock()
-
-	if v, ok := m.mappers[*cluster]; ok {
-		return v, nil
+	if bundle == nil {
+		return nil, nil
 	}
-
-	return nil, fmt.Errorf("mapper not found for cluster %s/%s after initialization", clusterNamespace, clusterName)
+	return bundle.mapper, nil
 }
 
 func (m *clusterCache) GetCachedDiscoveryClient(ctx context.Context, mgmtClient client.Client,
@@ -358,35 +366,29 @@ func (m *clusterCache) GetCachedDiscoveryClient(ctx context.Context, mgmtClient 
 		return dc, nil
 	}
 
-	// 2. Cache Miss: Initialize the cluster configuration
-	// This will populate m.cachedDiscoveryClient via GetKubernetesRestConfig
+	// 2. Cache Miss: initialize the cluster config, mapper and discovery client.
 	logger.V(logs.LogInfo).Info("discovery client cache miss, initializing cluster config")
-	_, err := m.GetKubernetesRestConfig(ctx, mgmtClient, clusterNamespace, clusterName,
-		"", "", clusterType, logger)
+	bundle, err := m.getDynamicAndDiscovery(ctx, mgmtClient, clusterNamespace, clusterName, clusterType, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize cluster config for discovery client: %w", err)
 	}
-
-	// 3. Retrieve the newly created client
-	m.rwMux.RLock()
-	defer m.rwMux.RUnlock()
-
-	if dc, ok := m.cachedDiscoveryClient[*cluster]; ok {
-		return dc, nil
+	if bundle == nil {
+		return nil, nil
 	}
-
-	return nil, fmt.Errorf("cached discovery client not found for cluster %s/%s after initialization",
-		clusterNamespace, clusterName)
+	return bundle.dc, nil
 }
 
 func (m *clusterCache) ResetMapper(clusterNamespace, clusterName string,
 	clusterType libsveltosv1beta1.ClusterType) {
 
-	m.rwMux.RLock()
-	defer m.rwMux.RUnlock()
-
 	cluster := getClusterObjectReference(clusterNamespace, clusterName, clusterType)
-	if mapper, ok := m.mappers[*cluster]; ok {
+
+	// Reset waits for any discovery request in flight, which on 401/403 needs rwMux to evict.
+	m.rwMux.RLock()
+	mapper := m.mappers[*cluster]
+	m.rwMux.RUnlock()
+
+	if mapper != nil {
 		mapper.Reset()
 	}
 }
@@ -394,12 +396,19 @@ func (m *clusterCache) ResetMapper(clusterNamespace, clusterName string,
 func (m *clusterCache) InvalidateDiscoveryClient(clusterNamespace, clusterName string,
 	clusterType libsveltosv1beta1.ClusterType) {
 
-	m.rwMux.RLock()
-	defer m.rwMux.RUnlock()
-
 	cluster := getClusterObjectReference(clusterNamespace, clusterName, clusterType)
-	if dc, ok := m.cachedDiscoveryClient[*cluster]; ok {
+
+	// Invalidate waits for any discovery request in flight, which on 401/403 needs rwMux to evict.
+	m.rwMux.RLock()
+	dc := m.cachedDiscoveryClient[*cluster]
+	state := m.discoveryStates[*cluster]
+	m.rwMux.RUnlock()
+
+	if dc != nil {
 		dc.Invalidate()
+	}
+	if state != nil {
+		state.resetRefreshed()
 	}
 }
 
@@ -452,6 +461,159 @@ func (m *clusterCache) GetKubernetesClient(ctx context.Context, mgmtClient clien
 	return c, nil
 }
 
+// GetDynamicClient returns a cached dynamic.Interface for the cluster.
+// Tenant (admin) configs are never cached.
+func (m *clusterCache) GetDynamicClient(ctx context.Context, mgmtClient client.Client,
+	clusterNamespace, clusterName, adminNamespace, adminName string,
+	clusterType libsveltosv1beta1.ClusterType, logger logr.Logger) (dynamic.Interface, error) {
+
+	if adminNamespace != "" || adminName != "" {
+		// cluster configs for admins are not cached
+		config, err := clusterproxy.GetKubernetesRestConfig(ctx, mgmtClient, clusterNamespace, clusterName,
+			adminNamespace, adminName, clusterType, logger)
+		if err != nil || config == nil {
+			return nil, err
+		}
+		return dynamic.NewForConfig(config)
+	}
+
+	bundle, err := m.getDynamicAndDiscovery(ctx, mgmtClient, clusterNamespace, clusterName, clusterType, logger)
+	if err != nil || bundle == nil {
+		return nil, err
+	}
+	return bundle.dynClient, nil
+}
+
+// GetDynamicResourceInterface returns a dynamic.ResourceInterface for gvk using the cluster's
+// cached dynamic client and discovery RESTMapper. NoMatch errors and type-level 404 responses
+// trigger a coalesced discovery refresh, and discovery entries expire after discoveryCacheMaxAge.
+// Tenant (admin) configs are never cached.
+func (m *clusterCache) GetDynamicResourceInterface(ctx context.Context, mgmtClient client.Client,
+	clusterNamespace, clusterName, adminNamespace, adminName string,
+	clusterType libsveltosv1beta1.ClusterType, gvk schema.GroupVersionKind,
+	namespace string, logger logr.Logger) (dynamic.ResourceInterface, error) {
+
+	if adminNamespace != "" || adminName != "" {
+		config, err := clusterproxy.GetKubernetesRestConfig(ctx, mgmtClient, clusterNamespace, clusterName,
+			adminNamespace, adminName, clusterType, logger)
+		if err != nil {
+			return nil, err
+		}
+		return k8s_utils.GetDynamicResourceInterface(config, gvk, namespace)
+	}
+
+	bundle, err := m.getDynamicAndDiscovery(ctx, mgmtClient, clusterNamespace, clusterName,
+		clusterType, logger)
+	if err != nil {
+		return nil, err
+	}
+	if bundle == nil || bundle.dynClient == nil {
+		return nil, fmt.Errorf("rest.Config is nil")
+	}
+
+	mapping, resolvedGen, err := resolveRESTMapping(bundle.mapper, bundle.dc, bundle.state, gvk)
+	if err != nil {
+		return nil, err
+	}
+
+	var dr dynamic.ResourceInterface
+	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
+		dr = bundle.dynClient.Resource(mapping.Resource).Namespace(namespace)
+	} else {
+		dr = bundle.dynClient.Resource(mapping.Resource)
+	}
+
+	return &refreshingResourceInterface{
+		ResourceInterface: dr,
+		onTypeNotFound: func() {
+			_ = refreshDiscovery(bundle.state, bundle.dc, bundle.mapper, resolvedGen)
+		},
+	}, nil
+}
+
+type dynamicClusterBundle struct {
+	dynClient dynamic.Interface
+	mapper    *restmapper.DeferredDiscoveryRESTMapper
+	dc        discovery.CachedDiscoveryInterface
+	state     *clusterDiscoveryState
+}
+
+func (m *clusterCache) getDynamicAndDiscovery(ctx context.Context, mgmtClient client.Client,
+	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
+	logger logr.Logger) (*dynamicClusterBundle, error) {
+
+	cluster := getClusterObjectReference(clusterNamespace, clusterName, clusterType)
+
+	m.rwMux.RLock()
+	dynClient := m.dynamicClients[*cluster]
+	mapper := m.mappers[*cluster]
+	dc := m.cachedDiscoveryClient[*cluster]
+	state := m.discoveryStates[*cluster]
+	m.rwMux.RUnlock()
+
+	if dynClient != nil && mapper != nil && dc != nil && state != nil {
+		return &dynamicClusterBundle{dynClient: dynClient, mapper: mapper, dc: dc, state: state}, nil
+	}
+
+	config, err := m.GetKubernetesRestConfig(ctx, mgmtClient, clusterNamespace, clusterName,
+		"", "", clusterType, logger)
+	if err != nil || config == nil {
+		return nil, err
+	}
+
+	m.rwMux.Lock()
+	defer m.rwMux.Unlock()
+
+	if m.configs[*cluster] != config {
+		return m.buildUncachedDynamicAndDiscovery(config)
+	}
+
+	if m.cachedDiscoveryClient[*cluster] == nil || m.mappers[*cluster] == nil {
+		rawDC, dcErr := discovery.NewDiscoveryClientForConfig(config)
+		if dcErr != nil {
+			return nil, dcErr
+		}
+		cachedDC := memory.NewMemCacheClient(rawDC)
+		m.cachedDiscoveryClient[*cluster] = cachedDC
+		m.mappers[*cluster] = restmapper.NewDeferredDiscoveryRESTMapper(cachedDC)
+	}
+	if m.discoveryStates[*cluster] == nil {
+		m.discoveryStates[*cluster] = &clusterDiscoveryState{}
+	}
+	if m.dynamicClients[*cluster] == nil {
+		d, dErr := dynamic.NewForConfig(config)
+		if dErr != nil {
+			return nil, dErr
+		}
+		m.dynamicClients[*cluster] = d
+	}
+
+	return &dynamicClusterBundle{
+		dynClient: m.dynamicClients[*cluster],
+		mapper:    m.mappers[*cluster],
+		dc:        m.cachedDiscoveryClient[*cluster],
+		state:     m.discoveryStates[*cluster],
+	}, nil
+}
+
+func (m *clusterCache) buildUncachedDynamicAndDiscovery(config *rest.Config) (*dynamicClusterBundle, error) {
+	d, err := dynamic.NewForConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	rawDC, err := discovery.NewDiscoveryClientForConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	cachedDC := memory.NewMemCacheClient(rawDC)
+	return &dynamicClusterBundle{
+		dynClient: d,
+		mapper:    restmapper.NewDeferredDiscoveryRESTMapper(cachedDC),
+		dc:        cachedDC,
+		state:     &clusterDiscoveryState{},
+	}, nil
+}
+
 func (m *clusterCache) StoreRestConfig(clusterNamespace, clusterName string,
 	clusterType libsveltosv1beta1.ClusterType, config *rest.Config) {
 
@@ -462,6 +624,10 @@ func (m *clusterCache) StoreRestConfig(clusterNamespace, clusterName string,
 
 	m.configs[*cluster] = config
 	delete(m.clients, *cluster)
+	delete(m.dynamicClients, *cluster)
+	delete(m.mappers, *cluster)
+	delete(m.cachedDiscoveryClient, *cluster)
+	delete(m.discoveryStates, *cluster)
 }
 
 func (m *clusterCache) updateSecretMap(sec, cluster *corev1.ObjectReference) {
