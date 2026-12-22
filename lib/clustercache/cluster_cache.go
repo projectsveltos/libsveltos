@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -43,7 +44,29 @@ import (
 var (
 	managerInstance *clusterCache
 	lock            = &sync.Mutex{}
+
+	transportWrapper atomic.Pointer[TransportWrapper]
 )
+
+// TransportWrapper wraps the http.RoundTripper of the rest.Config handed out by GetKubernetesRestConfig.
+type TransportWrapper func(rt http.RoundTripper) http.RoundTripper
+
+// SetTransportWrapper registers a function applied to the transport of every managed cluster
+// rest.Config handed out by GetKubernetesRestConfig (and of the clients GetKubernetesClient builds
+// from it). It lets a binary add behavior such as tracing or metrics to all requests sent to managed
+// clusters without touching each call site.
+//
+// The wrapper sits between the base transport and the one evicting the cache on 401/403, so it sees
+// every request and the response before eviction. Call it once at startup, before the first config
+// is requested: clients already built keep the wrapper they were created with. Passing nil removes it.
+// Configs for admins (adminNamespace/adminName set) are not cached and are not wrapped.
+func SetTransportWrapper(wrapper TransportWrapper) {
+	if wrapper == nil {
+		transportWrapper.Store(nil)
+		return
+	}
+	transportWrapper.Store(&wrapper)
+}
 
 type clusterCache struct {
 	rwMux sync.RWMutex
@@ -192,6 +215,9 @@ func (m *clusterCache) wrapWithAuthInvalidation(cfg *rest.Config, clusterNamespa
 	cfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
 		if base != nil {
 			rt = base(rt)
+		}
+		if wrapper := transportWrapper.Load(); wrapper != nil {
+			rt = (*wrapper)(rt)
 		}
 		return &authInvalidatingTransport{
 			base:             rt,

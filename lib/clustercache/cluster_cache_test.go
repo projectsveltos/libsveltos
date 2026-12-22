@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -65,6 +67,12 @@ spec:
         x-kubernetes-preserve-unknown-fields: true
 `
 )
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 var _ = Describe("Clustercache", func() {
 	var logger logr.Logger
@@ -294,6 +302,96 @@ var _ = Describe("Clustercache", func() {
 			APIVersion: libsveltosv1beta1.GroupVersion.String(),
 		}
 		Expect(cacheMgr.GetConfigFromMap(clusterObj)).ToNot(BeNil())
+	})
+
+	Context("SetTransportWrapper", func() {
+		AfterEach(func() {
+			clustercache.SetTransportWrapper(nil)
+		})
+
+		getConfig := func(serverURL string) *rest.Config {
+			createClusterResourcesWithServer(cluster, serverURL)
+			restConfig, err := clustercache.GetManager().GetKubernetesRestConfig(context.TODO(), testEnv.Client,
+				cluster.Namespace, cluster.Name, "", "", libsveltosv1beta1.ClusterTypeSveltos, logger)
+			Expect(err).To(BeNil())
+			Expect(restConfig).ToNot(BeNil())
+			return restConfig
+		}
+
+		get := func(restConfig *rest.Config, url string) int {
+			httpClient, err := rest.HTTPClientFor(restConfig)
+			Expect(err).To(BeNil())
+			resp, err := httpClient.Get(url + "/api")
+			Expect(err).To(BeNil())
+			Expect(resp.Body.Close()).To(Succeed())
+			return resp.StatusCode
+		}
+
+		It("applies the registered wrapper to requests made through the returned config", func() {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			var requests atomic.Int32
+			clustercache.SetTransportWrapper(func(rt http.RoundTripper) http.RoundTripper {
+				return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					requests.Add(1)
+					return rt.RoundTrip(req)
+				})
+			})
+
+			restConfig := getConfig(server.URL)
+			Expect(get(restConfig, server.URL)).To(Equal(http.StatusOK))
+			Expect(requests.Load()).To(Equal(int32(1)))
+		})
+
+		It("does not change anything when no wrapper is registered", func() {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			restConfig := getConfig(server.URL)
+			Expect(get(restConfig, server.URL)).To(Equal(http.StatusOK))
+		})
+
+		It("still evicts the cache on a 401 when a wrapper is registered", func() {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			defer server.Close()
+
+			var statuses []int
+			var mux sync.Mutex
+			clustercache.SetTransportWrapper(func(rt http.RoundTripper) http.RoundTripper {
+				return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					resp, err := rt.RoundTrip(req)
+					if resp != nil {
+						mux.Lock()
+						statuses = append(statuses, resp.StatusCode)
+						mux.Unlock()
+					}
+					return resp, err
+				})
+			})
+
+			restConfig := getConfig(server.URL)
+			clusterObj := &corev1.ObjectReference{
+				Namespace:  cluster.Namespace,
+				Name:       cluster.Name,
+				Kind:       libsveltosv1beta1.SveltosClusterKind,
+				APIVersion: libsveltosv1beta1.GroupVersion.String(),
+			}
+			Expect(clustercache.GetManager().GetConfigFromMap(clusterObj)).ToNot(BeNil())
+
+			Expect(get(restConfig, server.URL)).To(Equal(http.StatusUnauthorized))
+
+			mux.Lock()
+			Expect(statuses).To(Equal([]int{http.StatusUnauthorized}))
+			mux.Unlock()
+			Expect(clustercache.GetManager().GetConfigFromMap(clusterObj)).To(BeNil())
+		})
 	})
 
 	It("GetKubernetesClient returns the cached client until the cluster is removed", func() {
