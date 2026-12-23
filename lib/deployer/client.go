@@ -60,6 +60,18 @@ type deployer struct {
 
 	// notifyCh signals idle workers when work is added to jobQueue
 	notifyCh chan struct{}
+
+	// onComplete is an optional callback invoked after a job stores its final result
+	onComplete CompletionCallback
+}
+
+// SetOnComplete registers an optional callback invoked when a request completes and its
+// result has been stored. Passing nil clears the callback. The callback is invoked without
+// holding internal locks and must be fast and non-blocking.
+func (d *deployer) SetOnComplete(fn CompletionCallback) {
+	d.mu.Lock()
+	d.onComplete = fn
+	d.mu.Unlock()
 }
 
 // GetClient return a deployer client, implementing the DeployerInterface

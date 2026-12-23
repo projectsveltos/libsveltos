@@ -206,7 +206,8 @@ func processRequests(ctx context.Context, d *deployer, i int, logger logr.Logger
 		applicant, featureID, _ := getApplicatantAndFeatureFromKey(params.key)
 		cleanup, err := getIsCleanupFromKey(params.key)
 		if err != nil {
-			storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
+			cb := storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
+			invokeOnComplete(cb, ns, name, applicant, featureID, clusterType, cleanup, err)
 		} else {
 			l.Info(fmt.Sprintf("worker: %d processing request. cleanup: %t", id, cleanup))
 			start := time.Now()
@@ -214,7 +215,8 @@ func processRequests(ctx context.Context, d *deployer, i int, logger logr.Logger
 			err = params.handler(ctx, d.Client,
 				ns, name, applicant, featureID, clusterType, params.handlerOptions,
 				l)
-			storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
+			cb := storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
+			invokeOnComplete(cb, ns, name, applicant, featureID, clusterType, cleanup, err)
 			elapsed := time.Since(start)
 			if params.metric != nil {
 				params.metric(elapsed, ns, name, featureID, clusterType, l)
@@ -223,12 +225,38 @@ func processRequests(ctx context.Context, d *deployer, i int, logger logr.Logger
 	}
 }
 
+func invokeOnComplete(cb CompletionCallback, ns, name, applicant, featureID string,
+	clusterType sveltosv1beta1.ClusterType, cleanup bool, err error) {
+
+	if cb == nil {
+		return
+	}
+	cb(CompletionEvent{
+		ClusterNamespace: ns,
+		ClusterName:      name,
+		Applicant:        applicant,
+		FeatureID:        featureID,
+		ClusterType:      clusterType,
+		Cleanup:          cleanup,
+		Err:              err,
+	})
+}
+
+func skipOnComplete(o Options) bool {
+	if o.HandlerOptions == nil {
+		return false
+	}
+	skip, _ := o.HandlerOptions[SkipOnCompleteOption].(bool)
+	return skip
+}
+
 // doneProcessing does following:
 // - set results for further in time lookup
 // - remove key from inProgress
 // - if key is in dirty, remove it from there and add it to the back of the jobQueue
+// Returns the CompletionCallback to invoke (outside d.mu) when a final result was stored.
 func storeResult(d *deployer, key string, err error, handlerOptions Options,
-	handler RequestHandler, metricHandler MetricHandler, logger logr.Logger) {
+	handler RequestHandler, metricHandler MetricHandler, logger logr.Logger) CompletionCallback {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -270,10 +298,14 @@ func storeResult(d *deployer, key string, err error, handlerOptions Options,
 		l.V(logs.LogDebug).Info("found in dirty. Ignore result")
 		delete(d.results, key)
 		d.signalWorker()
-		return
+		return nil
 	}
 
 	d.results[key] = err
+	if skipOnComplete(handlerOptions) {
+		return nil
+	}
+	return d.onComplete
 }
 
 // getRequestStatus gets requests status.

@@ -421,4 +421,106 @@ var _ = Describe("Worker", func() {
 		}()
 		Eventually(exited, 500*time.Millisecond).Should(BeClosed())
 	})
+
+	It("invokes OnComplete after storing the result without holding locks", func() {
+		c := fake.NewClientBuilder().WithObjects(nil...).Build()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		logger := textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1)))
+		d := deployer.NewTestDeployer(ctx, logger, c, 2)
+
+		ns := namespacePrefix + randomString()
+		name := randomString()
+		applicant := randomString()
+		featureID := randomString()
+		Expect(d.RegisterFeatureID(featureID)).To(Succeed())
+
+		events := make(chan deployer.CompletionEvent, 2)
+		resultStatusCh := make(chan deployer.ResultStatus, 2)
+		d.SetOnComplete(func(ev deployer.CompletionEvent) {
+			// Calling GetResult inside the callback proves d.mu is not held and
+			// that the result is already stored before OnComplete fires.
+			res := d.GetResult(ctx, ev.ClusterNamespace, ev.ClusterName, ev.Applicant,
+				ev.FeatureID, ev.ClusterType, ev.Cleanup)
+			resultStatusCh <- res.ResultStatus
+			events <- ev
+		})
+
+		handlerErr := errors.New("boom")
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false,
+			func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
+				_ deployer.Options, _ logr.Logger) error {
+				return handlerErr
+			}, nil, deployer.Options{})).To(Succeed())
+
+		var ev deployer.CompletionEvent
+		Eventually(events, time.Second).Should(Receive(&ev))
+		Expect(ev.ClusterNamespace).To(Equal(ns))
+		Expect(ev.ClusterName).To(Equal(name))
+		Expect(ev.Applicant).To(Equal(applicant))
+		Expect(ev.FeatureID).To(Equal(featureID))
+		Expect(ev.ClusterType).To(Equal(sveltosv1beta1.ClusterTypeSveltos))
+		Expect(ev.Cleanup).To(BeFalse())
+		Expect(ev.Err).To(MatchError(handlerErr))
+		Eventually(resultStatusCh, time.Second).Should(Receive(Equal(deployer.Failed)))
+	})
+
+	It("suppresses OnComplete when SkipOnCompleteOption is set and on superseded dirty runs", func() {
+		c := fake.NewClientBuilder().WithObjects(nil...).Build()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		logger := textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1)))
+		d := deployer.NewTestDeployer(ctx, logger, c, 1)
+
+		ns := namespacePrefix + randomString()
+		name := randomString()
+		applicant := randomString()
+		featureID := randomString()
+		Expect(d.RegisterFeatureID(featureID)).To(Succeed())
+
+		var cbCount atomic.Int32
+		d.SetOnComplete(func(_ deployer.CompletionEvent) {
+			cbCount.Add(1)
+		})
+
+		// SkipOnCompleteOption suppresses callback.
+		skipDone := make(chan struct{})
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false,
+			func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
+				_ deployer.Options, _ logr.Logger) error {
+				close(skipDone)
+				return nil
+			}, nil, deployer.Options{
+				HandlerOptions: map[string]any{deployer.SkipOnCompleteOption: true},
+			})).To(Succeed())
+		Eventually(skipDone, time.Second).Should(BeClosed())
+		Eventually(func() deployer.ResultStatus {
+			return d.GetResult(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false).ResultStatus
+		}, time.Second, 10*time.Millisecond).Should(Equal(deployer.Deployed))
+		Expect(cbCount.Load()).To(Equal(int32(0)))
+
+		// Dirty re-queue must fire OnComplete only once (for the final run).
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var runs atomic.Int32
+		handler := func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
+			_ deployer.Options, _ logr.Logger) error {
+			if runs.Add(1) == 1 {
+				close(firstStarted)
+				<-releaseFirst
+			}
+			return nil
+		}
+
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
+			handler, nil, deployer.Options{})).To(Succeed())
+		Eventually(firstStarted, time.Second).Should(BeClosed())
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
+			handler, nil, deployer.Options{})).To(Succeed())
+		close(releaseFirst)
+
+		Eventually(runs.Load, time.Second, 10*time.Millisecond).Should(Equal(int32(2)))
+		Eventually(cbCount.Load, time.Second, 10*time.Millisecond).Should(Equal(int32(1)))
+		Consistently(cbCount.Load, 100*time.Millisecond, 20*time.Millisecond).Should(Equal(int32(1)))
+	})
 })

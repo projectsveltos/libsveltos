@@ -110,6 +110,7 @@ func (d *deployer) ClearInternalStruct() {
 	d.jobQueue = make([]requestParams, 0)
 	d.results = make(map[string]error)
 	d.features = make(map[string]bool)
+	d.onComplete = nil
 }
 
 func (d *deployer) GetResults() map[string]error {

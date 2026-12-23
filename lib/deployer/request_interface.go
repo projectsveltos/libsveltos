@@ -28,7 +28,28 @@ import (
 
 const (
 	unavailable = "unavailable"
+
+	// SkipOnCompleteOption, when set to true in Options.HandlerOptions, suppresses the
+	// CompletionCallback for that request (e.g. pull-mode staging jobs where handler
+	// completion only means the bundle was staged, not applied by the agent).
+	SkipOnCompleteOption = "skipOnComplete"
 )
+
+// CompletionEvent describes a finished deployer request whose result has been stored.
+type CompletionEvent struct {
+	ClusterNamespace string
+	ClusterName      string
+	Applicant        string
+	FeatureID        string
+	ClusterType      libsveltosv1beta1.ClusterType
+	Cleanup          bool
+	Err              error
+}
+
+// CompletionCallback is invoked after a request finishes and its result has been stored.
+// Implementations must be fast and non-blocking (for example, a non-blocking send to a
+// buffered channel) so the worker goroutine can proceed to the next queued job without delay.
+type CompletionCallback func(event CompletionEvent)
 
 type ResultStatus int64
 
