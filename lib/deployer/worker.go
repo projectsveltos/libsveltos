@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
@@ -66,10 +65,6 @@ type responseParams struct {
 	err error
 }
 
-var (
-	controlClusterClient client.Client
-)
-
 // startWorkloadWorkers initializes all internal structures and starts
 // pool of workers
 // - numWorker is number of requested workers
@@ -81,7 +76,7 @@ func (d *deployer) startWorkloadWorkers(ctx context.Context, numOfWorker int, lo
 	d.jobQueue = make([]requestParams, 0)
 	d.results = make(map[string]error)
 	d.features = make(map[string]bool)
-	controlClusterClient = d.Client
+	d.notifyCh = make(chan struct{}, 1)
 
 	for i := 0; i < numOfWorker; i++ {
 		go processRequests(ctx, d, i, logger.WithValues("worker", fmt.Sprintf("%d", i)))
@@ -152,63 +147,78 @@ func getIsCleanupFromKey(key string) (cleanup bool, err error) {
 	return
 }
 
+func popNextJob(d *deployer, logger logr.Logger) *requestParams {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if len(d.jobQueue) == 0 {
+		return nil
+	}
+
+	// take a request from queue and remove it from queue
+	params := &requestParams{
+		key:            d.jobQueue[0].key,
+		handler:        d.jobQueue[0].handler,
+		handlerOptions: d.jobQueue[0].handlerOptions,
+		metric:         d.jobQueue[0].metric,
+	}
+	d.jobQueue = d.jobQueue[1:]
+	l := logger.WithValues("key", params.key)
+	l.V(logs.LogVerbose).Info("take from jobQueue")
+	// Add to inProgress
+	l.V(logs.LogVerbose).Info("add to inProgress")
+	d.inProgress = append(d.inProgress, params.key)
+	// If present remove from dirty
+	for i := range d.dirty {
+		if d.dirty[i] == params.key {
+			l.V(logs.LogVerbose).Info("remove from dirty")
+			d.dirty = removeFromSlice(d.dirty, i)
+			break
+		}
+	}
+	if len(d.jobQueue) > 0 {
+		d.signalWorker()
+	}
+	return params
+}
+
 func processRequests(ctx context.Context, d *deployer, i int, logger logr.Logger) {
 	id := i
-	var params *requestParams
 
 	logger.V(logs.LogInfo).Info(fmt.Sprintf("started worker %d", id))
 
 	for {
-		if params != nil {
-			l := logger.WithValues("key", params.key)
-			// Get error only from getIsCleanupFromKey as same key is always used
-			ns, name, _ := getClusterFromKey(params.key)
-			clusterType, _ := getClusterTypeFromKey(params.key)
-			applicant, featureID, _ := getApplicatantAndFeatureFromKey(params.key)
-			cleanup, err := getIsCleanupFromKey(params.key)
-			if err != nil {
-				storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
-			} else {
-				l.Info(fmt.Sprintf("worker: %d processing request. cleanup: %t", id, cleanup))
-				start := time.Now()
-				l.V(logs.LogDebug).Info("invoking handler")
-				err = params.handler(ctx, controlClusterClient,
-					ns, name, applicant, featureID, clusterType, params.handlerOptions,
-					l)
-				storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
-				elapsed := time.Since(start)
-				if params.metric != nil {
-					params.metric(elapsed, ns, name, featureID, clusterType, l)
-				}
+		params := popNextJob(d, logger)
+		if params == nil {
+			select {
+			case <-d.notifyCh:
+				continue
+			case <-ctx.Done():
+				logger.V(logs.LogInfo).Info("context canceled")
+				return
 			}
 		}
-		params = nil
-		select {
-		case <-time.After(1 * time.Second):
-			d.mu.Lock()
-			if len(d.jobQueue) > 0 {
-				// take a request from queue and remove it from queue
-				params = &requestParams{key: d.jobQueue[0].key, handler: d.jobQueue[0].handler,
-					handlerOptions: d.jobQueue[0].handlerOptions, metric: d.jobQueue[0].metric}
-				d.jobQueue = d.jobQueue[1:]
-				l := logger.WithValues("key", params.key)
-				l.V(logs.LogVerbose).Info("take from jobQueue")
-				// Add to inProgress
-				l.V(logs.LogVerbose).Info("add to inProgress")
-				d.inProgress = append(d.inProgress, params.key)
-				// If present remove from dirty
-				for i := range d.dirty {
-					if d.dirty[i] == params.key {
-						l.V(logs.LogVerbose).Info("remove from dirty")
-						d.dirty = removeFromSlice(d.dirty, i)
-						break
-					}
-				}
+
+		l := logger.WithValues("key", params.key)
+		// Get error only from getIsCleanupFromKey as same key is always used
+		ns, name, _ := getClusterFromKey(params.key)
+		clusterType, _ := getClusterTypeFromKey(params.key)
+		applicant, featureID, _ := getApplicatantAndFeatureFromKey(params.key)
+		cleanup, err := getIsCleanupFromKey(params.key)
+		if err != nil {
+			storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
+		} else {
+			l.Info(fmt.Sprintf("worker: %d processing request. cleanup: %t", id, cleanup))
+			start := time.Now()
+			l.V(logs.LogDebug).Info("invoking handler")
+			err = params.handler(ctx, d.Client,
+				ns, name, applicant, featureID, clusterType, params.handlerOptions,
+				l)
+			storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
+			elapsed := time.Since(start)
+			if params.metric != nil {
+				params.metric(elapsed, ns, name, featureID, clusterType, l)
 			}
-			d.mu.Unlock()
-		case <-ctx.Done():
-			logger.V(logs.LogInfo).Info("context canceled")
-			return
 		}
 	}
 }
@@ -259,6 +269,7 @@ func storeResult(d *deployer, key string, err error, handlerOptions Options,
 		d.dirty = removeFromSlice(d.dirty, i)
 		l.V(logs.LogDebug).Info("found in dirty. Ignore result")
 		delete(d.results, key)
+		d.signalWorker()
 		return
 	}
 

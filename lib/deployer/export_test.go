@@ -16,6 +16,13 @@ limitations under the License.
 
 package deployer
 
+import (
+	"context"
+
+	"github.com/go-logr/logr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
 var (
 	GetClusterFromKey               = getClusterFromKey
 	GetApplicatantAndFeatureFromKey = getApplicatantAndFeatureFromKey
@@ -34,23 +41,45 @@ var (
 	RequiresRecreate = requiresRecreate
 )
 
+// NewTestDeployer creates an isolated deployer instance for tests with numOfWorker workers.
+// Passing 0 lets unit tests inspect internal queue state without background workers racing.
+func NewTestDeployer(ctx context.Context, l logr.Logger, c client.Client, numOfWorker int) *deployer {
+	d := &deployer{log: l, Client: c}
+	d.startWorkloadWorkers(ctx, numOfWorker, l)
+	return d
+}
+
 func (d *deployer) SetInProgress(inProgress []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.inProgress = inProgress
 }
 
 func (d *deployer) GetInProgress() []string {
-	return d.inProgress
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, len(d.inProgress))
+	copy(out, d.inProgress)
+	return out
 }
 
 func (d *deployer) SetDirty(dirty []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.dirty = dirty
 }
 
 func (d *deployer) GetDirty() []string {
-	return d.dirty
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, len(d.dirty))
+	copy(out, d.dirty)
+	return out
 }
 
 func (d *deployer) SetJobQueue(key string, handler RequestHandler, metricHandler MetricHandler) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	reqParam := requestParams{
 		key:     key,
 		handler: handler,
@@ -60,14 +89,22 @@ func (d *deployer) SetJobQueue(key string, handler RequestHandler, metricHandler
 }
 
 func (d *deployer) GetJobQueue() []requestParams {
-	return d.jobQueue
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]requestParams, len(d.jobQueue))
+	copy(out, d.jobQueue)
+	return out
 }
 
 func (d *deployer) SetResults(results map[string]error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.results = results
 }
 
 func (d *deployer) ClearInternalStruct() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.dirty = make([]string, 0)
 	d.inProgress = make([]string, 0)
 	d.jobQueue = make([]requestParams, 0)
@@ -76,7 +113,13 @@ func (d *deployer) ClearInternalStruct() {
 }
 
 func (d *deployer) GetResults() map[string]error {
-	return d.results
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string]error, len(d.results))
+	for k, v := range d.results {
+		out[k] = v
+	}
+	return out
 }
 
 func IsResponseDeployed(resp *responseParams) bool {
