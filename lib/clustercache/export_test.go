@@ -51,6 +51,13 @@ func SetDiscoveryCacheMaxAgeForTest(d time.Duration) func() {
 	}
 }
 
+func SetNamespaceCacheTTLForTest(d time.Duration) func() {
+	prev := namespaceCacheTTLNanos.Swap(int64(d))
+	return func() {
+		namespaceCacheTTLNanos.Store(prev)
+	}
+}
+
 func (m *clusterCache) GetSecretForCluster(cluster *corev1.ObjectReference) *corev1.ObjectReference {
 	return m.clusters[*cluster]
 }

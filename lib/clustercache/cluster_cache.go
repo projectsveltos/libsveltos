@@ -84,6 +84,7 @@ type clusterCache struct {
 	mappers               map[corev1.ObjectReference]*restmapper.DeferredDiscoveryRESTMapper
 	cachedDiscoveryClient map[corev1.ObjectReference]discovery.CachedDiscoveryInterface
 	discoveryStates       map[corev1.ObjectReference]*clusterDiscoveryState
+	knownNamespaces       map[corev1.ObjectReference]*namespaceCache
 
 	// key: cluster, value: Secret with kubeconfig
 	clusters map[corev1.ObjectReference]*corev1.ObjectReference
@@ -107,6 +108,7 @@ func GetManager() *clusterCache {
 				mappers:               make(map[corev1.ObjectReference]*restmapper.DeferredDiscoveryRESTMapper),
 				cachedDiscoveryClient: make(map[corev1.ObjectReference]discovery.CachedDiscoveryInterface),
 				discoveryStates:       make(map[corev1.ObjectReference]*clusterDiscoveryState),
+				knownNamespaces:       make(map[corev1.ObjectReference]*namespaceCache),
 				secrets:               make(map[corev1.ObjectReference]*libsveltosset.Set),
 				rwMux:                 sync.RWMutex{},
 			}
@@ -140,6 +142,7 @@ func (m *clusterCache) RemoveCluster(clusterNamespace, clusterName string,
 	delete(m.mappers, *cluster)
 	delete(m.cachedDiscoveryClient, *cluster)
 	delete(m.discoveryStates, *cluster)
+	delete(m.knownNamespaces, *cluster)
 }
 
 // RemoveSecret removes any in-memory data related to secret
@@ -161,6 +164,7 @@ func (m *clusterCache) RemoveSecret(sec *corev1.ObjectReference) {
 		delete(m.cachedDiscoveryClient, clusters[i])
 		delete(m.mappers, clusters[i])
 		delete(m.discoveryStates, clusters[i])
+		delete(m.knownNamespaces, clusters[i])
 	}
 }
 
@@ -628,6 +632,7 @@ func (m *clusterCache) StoreRestConfig(clusterNamespace, clusterName string,
 	delete(m.mappers, *cluster)
 	delete(m.cachedDiscoveryClient, *cluster)
 	delete(m.discoveryStates, *cluster)
+	delete(m.knownNamespaces, *cluster)
 }
 
 func (m *clusterCache) updateSecretMap(sec, cluster *corev1.ObjectReference) {
