@@ -57,6 +57,9 @@ type deployer struct {
 
 	// features contains currently registered feature ID
 	features map[string]bool
+
+	// notifyCh signals idle workers when work is added to jobQueue
+	notifyCh chan struct{}
 }
 
 // GetClient return a deployer client, implementing the DeployerInterface
@@ -151,8 +154,19 @@ func (d *deployer) Deploy(
 	d.log.V(logs.LogVerbose).Info("request added to jobQueue")
 	req := requestParams{key: key, handler: f, metric: m, handlerOptions: o}
 	d.jobQueue = append(d.jobQueue, req)
+	d.signalWorker()
 
 	return nil
+}
+
+func (d *deployer) signalWorker() {
+	if d.notifyCh == nil {
+		return
+	}
+	select {
+	case d.notifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func (d *deployer) updateJobQueue(key string, f RequestHandler,

@@ -226,8 +226,8 @@ var _ = Describe("Client", func() {
 		c := fake.NewClientBuilder().WithObjects(nil...).Build()
 		ctx, cancel := context.WithCancel(context.TODO())
 		defer cancel()
-		d := deployer.GetClient(context.TODO(),
-			textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1))), c, 10)
+		d := deployer.NewTestDeployer(ctx,
+			textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1))), c, 0)
 		defer d.ClearInternalStruct()
 
 		err := d.RegisterFeatureID(featureID)
@@ -312,7 +312,7 @@ var _ = Describe("Client", func() {
 		c := fake.NewClientBuilder().WithObjects(nil...).Build()
 		ctx, cancel := context.WithCancel(context.TODO())
 		defer cancel()
-		d := deployer.GetClient(context.TODO(), logger, c, 10)
+		d := deployer.NewTestDeployer(ctx, logger, c, 0)
 		defer d.ClearInternalStruct()
 
 		err := d.RegisterFeatureID(featureID)
@@ -351,8 +351,8 @@ var _ = Describe("Client", func() {
 		c := fake.NewClientBuilder().WithObjects(nil...).Build()
 		ctx, cancel := context.WithCancel(context.TODO())
 		defer cancel()
-		d := deployer.GetClient(context.TODO(),
-			textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1))), c, 10)
+		d := deployer.NewTestDeployer(ctx,
+			textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1))), c, 0)
 		defer d.ClearInternalStruct()
 
 		err := d.RegisterFeatureID(featureID)

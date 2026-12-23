@@ -19,6 +19,9 @@ package deployer_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -138,7 +141,8 @@ var _ = Describe("Worker", func() {
 
 	It("storeResult ignores result and removes key from dirty and adds to jobQueue", func() {
 		c := fake.NewClientBuilder().WithObjects(nil...).Build()
-		d := deployer.GetClient(context.TODO(), textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1))), c, 10)
+		d := deployer.NewTestDeployer(context.TODO(),
+			textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1))), c, 0)
 		defer d.ClearInternalStruct()
 
 		ns := namespacePrefix + randomString()
@@ -269,22 +273,152 @@ var _ = Describe("Worker", func() {
 
 		go deployer.ProcessRequests(ctx, d, 1,
 			textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1))))
-		gotResult := false
+		var gotResult atomic.Bool
 		go func() {
-			// wait for processRequest to process the request
-			// processRequest processes queued request every second
 			<-messages
 			By("read from channel. Request is processed")
-			gotResult = true
+			gotResult.Store(true)
 			cancel()
 		}()
 		// wait for result to be available
-		Eventually(func() bool {
-			return gotResult
-		}, 20*time.Second, time.Second).Should(BeTrue())
+		Eventually(gotResult.Load, 20*time.Second, 100*time.Millisecond).Should(BeTrue())
 
-		resp, err := deployer.GetRequestStatus(d, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, cleanup)
+		Eventually(func() bool {
+			resp, err := deployer.GetRequestStatus(d, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, cleanup)
+			return err == nil && deployer.IsResponseDeployed(resp)
+		}, 5*time.Second, 10*time.Millisecond).Should(BeTrue())
+	})
+
+	It("wakes idle workers immediately on Deploy without waiting for a polling interval", func() {
+		c := fake.NewClientBuilder().WithObjects(nil...).Build()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		logger := textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1)))
+		d := deployer.NewTestDeployer(ctx, logger, c, 2)
+
+		featureID := randomString()
+		Expect(d.RegisterFeatureID(featureID)).To(Succeed())
+
+		// Give workers a brief moment to settle into the idle select before enqueuing.
+		time.Sleep(20 * time.Millisecond)
+
+		started := make(chan struct{})
+		enqueueAt := time.Now()
+		err := d.Deploy(ctx, namespacePrefix+randomString(), randomString(), randomString(), featureID,
+			sveltosv1beta1.ClusterTypeCapi, false,
+			func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
+				_ deployer.Options, _ logr.Logger) error {
+				close(started)
+				return nil
+			}, nil, deployer.Options{})
 		Expect(err).To(BeNil())
-		Expect(deployer.IsResponseDeployed(resp)).To(BeTrue())
+
+		Eventually(started, 500*time.Millisecond).Should(BeClosed())
+		Expect(time.Since(enqueueAt)).To(BeNumerically("<", 500*time.Millisecond))
+	})
+
+	It("fans out burst jobs concurrently across multiple workers", func() {
+		const numWorkers = 4
+		c := fake.NewClientBuilder().WithObjects(nil...).Build()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		logger := textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1)))
+		d := deployer.NewTestDeployer(ctx, logger, c, numWorkers)
+
+		featureID := randomString()
+		Expect(d.RegisterFeatureID(featureID)).To(Succeed())
+
+		time.Sleep(20 * time.Millisecond)
+
+		entered := make(chan struct{}, numWorkers)
+		release := make(chan struct{})
+		var done atomic.Int32
+		handler := func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
+			_ deployer.Options, _ logr.Logger) error {
+			entered <- struct{}{}
+			<-release
+			done.Add(1)
+			return nil
+		}
+
+		for i := range numWorkers {
+			Expect(d.Deploy(ctx, namespacePrefix+randomString(), fmt.Sprintf("cluster-%d", i), randomString(),
+				featureID, sveltosv1beta1.ClusterTypeSveltos, false, handler, nil, deployer.Options{})).To(Succeed())
+		}
+
+		// All workers must enter concurrently before any job finishes.
+		for range numWorkers {
+			Eventually(entered, 500*time.Millisecond).Should(Receive())
+		}
+		close(release)
+		Eventually(done.Load, 500*time.Millisecond, 10*time.Millisecond).Should(Equal(int32(numWorkers)))
+	})
+
+	It("wakes a worker immediately when a dirty key is re-queued on completion", func() {
+		c := fake.NewClientBuilder().WithObjects(nil...).Build()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		logger := textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1)))
+		d := deployer.NewTestDeployer(ctx, logger, c, 1)
+
+		ns := namespacePrefix + randomString()
+		name := randomString()
+		applicant := randomString()
+		featureID := randomString()
+		Expect(d.RegisterFeatureID(featureID)).To(Succeed())
+
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		secondDone := make(chan struct{})
+		var calls atomic.Int32
+
+		handler := func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
+			_ deployer.Options, _ logr.Logger) error {
+			switch calls.Add(1) {
+			case 1:
+				close(firstStarted)
+				<-releaseFirst
+			case 2:
+				close(secondDone)
+			}
+			return nil
+		}
+
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
+			handler, nil, deployer.Options{})).To(Succeed())
+		Eventually(firstStarted, 500*time.Millisecond).Should(BeClosed())
+
+		// Enqueue again while in-progress to mark the key dirty.
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
+			handler, nil, deployer.Options{})).To(Succeed())
+
+		releaseAt := time.Now()
+		close(releaseFirst)
+		Eventually(secondDone, 500*time.Millisecond).Should(BeClosed())
+		Expect(time.Since(releaseAt)).To(BeNumerically("<", 500*time.Millisecond))
+	})
+
+	It("stops idle workers cleanly when context is canceled", func() {
+		c := fake.NewClientBuilder().WithObjects(nil...).Build()
+		ctx, cancel := context.WithCancel(context.Background())
+		logger := textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1)))
+		d := deployer.NewTestDeployer(ctx, logger, c, 0)
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			deployer.ProcessRequests(ctx, d, 0, logger)
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+
+		exited := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(exited)
+		}()
+		Eventually(exited, 500*time.Millisecond).Should(BeClosed())
 	})
 })
