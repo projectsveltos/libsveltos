@@ -30,6 +30,25 @@ const (
 	unavailable = "unavailable"
 )
 
+// CompletionEvent describes a finished deployer request whose result has been stored.
+type CompletionEvent struct {
+	ClusterNamespace string
+	ClusterName      string
+	Applicant        string
+	FeatureID        string
+	ClusterType      libsveltosv1beta1.ClusterType
+	Cleanup          bool
+	Err              error
+}
+
+// CompletionCallback is invoked after a request finishes and its result has been stored.
+// It runs for both deploy and cleanup requests (event.Cleanup == true) and on both success
+// and failure (event.Err != nil), so callers must handle all of those cases.
+// It is invoked without holding internal deployer locks and must be fast and non-blocking
+// (for example, a non-blocking send to a buffered channel) so the worker goroutine can
+// proceed to the next queued job without delay. Panics are recovered and logged.
+type CompletionCallback func(event CompletionEvent)
+
 type ResultStatus int64
 
 const (

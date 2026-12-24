@@ -46,6 +46,9 @@ type deployer struct {
 	// and are currently waiting to be served.
 	dirty []string
 
+	// dirtyParams stores the latest request parameters for keys marked dirty while inProgress.
+	dirtyParams map[string]requestParams
+
 	// inProgress contains all request that are currently being served.
 	inProgress []string
 
@@ -93,6 +96,12 @@ func (d *deployer) RegisterFeatureID(
 
 type Options struct {
 	HandlerOptions map[string]any
+
+	// OnComplete is an optional callback invoked after this request finishes and its
+	// final result has been stored. Leave nil to opt out. It is invoked for both deploy
+	// and cleanup requests and on both success and failure (event.Err != nil), without
+	// holding internal deployer locks, and must be fast and non-blocking.
+	OnComplete CompletionCallback
 }
 
 func (d *deployer) Deploy(
@@ -118,8 +127,9 @@ func (d *deployer) Deploy(
 	for i := range d.dirty {
 		if d.dirty[i] == key {
 			d.log.V(logs.LogVerbose).Info("request is already present in dirty")
-			// Update JobQueue has options might have changed
+			// Update JobQueue and dirtyParams as handler/options might have changed
 			d.updateJobQueue(key, f, m, o)
+			d.dirtyParams[key] = requestParams{key: key, handler: f, metric: m, handlerOptions: o}
 			return nil
 		}
 	}
@@ -147,6 +157,7 @@ func (d *deployer) Deploy(
 	for i := range d.inProgress {
 		if d.inProgress[i] == key {
 			d.log.V(logs.LogVerbose).Info("request is already in inProgress")
+			d.dirtyParams[key] = requestParams{key: key, handler: f, metric: m, handlerOptions: o}
 			return nil
 		}
 	}
@@ -277,5 +288,6 @@ func (d *deployer) CleanupEntries(
 		break
 	}
 
+	delete(d.dirtyParams, key)
 	delete(d.results, key)
 }
