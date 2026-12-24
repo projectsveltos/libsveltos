@@ -254,6 +254,82 @@ var _ = Describe("clusterproxy ", func() {
 		Expect(ready).To(Equal(false))
 	})
 
+	It("IsClusterReadyToBeConfigured returns false when CAPI Cluster RemoteConnectionProbe is false", func() {
+		initialized := true
+		cluster.Status.Initialization = clusterv1.ClusterInitializationStatus{
+			ControlPlaneInitialized: &initialized,
+		}
+		cluster.Status.Conditions = []metav1.Condition{
+			{
+				Type:   clusterv1.ClusterRemoteConnectionProbeCondition,
+				Status: metav1.ConditionFalse,
+				Reason: clusterv1.ClusterRemoteConnectionProbeFailedReason,
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+		clusterRef := &corev1.ObjectReference{Namespace: cluster.Namespace, Name: cluster.Name, Kind: capiClusterKind}
+
+		ready, err := clusterproxy.IsClusterReadyToBeConfigured(context.TODO(), c, clusterRef, logger)
+		Expect(err).To(BeNil())
+		Expect(ready).To(BeFalse())
+
+		// Connection restored
+		currentCluster := &clusterv1.Cluster{}
+		Expect(c.Get(context.TODO(), types.NamespacedName{Namespace: cluster.Namespace, Name: cluster.Name},
+			currentCluster)).To(Succeed())
+		currentCluster.Status.Conditions[0].Status = metav1.ConditionTrue
+		currentCluster.Status.Conditions[0].Reason = clusterv1.ClusterRemoteConnectionProbeSucceededReason
+		Expect(c.Update(context.TODO(), currentCluster)).To(Succeed())
+
+		ready, err = clusterproxy.IsClusterReadyToBeConfigured(context.TODO(), c, clusterRef, logger)
+		Expect(err).To(BeNil())
+		Expect(ready).To(BeTrue())
+	})
+
+	It("IsClusterReadyToBeConfigured does not consider a CAPI Cluster down when RemoteConnectionProbe is unknown or missing", func() {
+		initialized := true
+		cluster.Status.Initialization = clusterv1.ClusterInitializationStatus{
+			ControlPlaneInitialized: &initialized,
+		}
+		clusterRef := &corev1.ObjectReference{Namespace: cluster.Namespace, Name: cluster.Name, Kind: capiClusterKind}
+
+		// RemoteConnectionProbe missing
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+		ready, err := clusterproxy.IsClusterReadyToBeConfigured(context.TODO(), c, clusterRef, logger)
+		Expect(err).To(BeNil())
+		Expect(ready).To(BeTrue())
+
+		// RemoteConnectionProbe unknown
+		cluster.Status.Conditions = []metav1.Condition{
+			{
+				Type:   clusterv1.ClusterRemoteConnectionProbeCondition,
+				Status: metav1.ConditionUnknown,
+				Reason: clusterv1.ClusterRemoteConnectionProbeFailedReason,
+			},
+		}
+		c = fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+		ready, err = clusterproxy.IsClusterReadyToBeConfigured(context.TODO(), c, clusterRef, logger)
+		Expect(err).To(BeNil())
+		Expect(ready).To(BeTrue())
+	})
+
+	It("IsClusterReadyToBeConfigured returns false for a CAPI Cluster not initialized even when RemoteConnectionProbe is true", func() {
+		cluster.Status.Conditions = []metav1.Condition{
+			{
+				Type:   clusterv1.ClusterRemoteConnectionProbeCondition,
+				Status: metav1.ConditionTrue,
+				Reason: clusterv1.ClusterRemoteConnectionProbeSucceededReason,
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+		ready, err := clusterproxy.IsClusterReadyToBeConfigured(context.TODO(), c,
+			&corev1.ObjectReference{Namespace: cluster.Namespace, Name: cluster.Name, Kind: capiClusterKind}, logger)
+		Expect(err).To(BeNil())
+		Expect(ready).To(BeFalse())
+	})
+
 	It("UpdateSveltosSecretData updates secret with SveltosCluster kubeconfig", func() {
 		randomData := []byte(randomString())
 		kubeconfigKey := randomString()

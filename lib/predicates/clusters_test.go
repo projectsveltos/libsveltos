@@ -37,6 +37,8 @@ const (
 	pausedAnnotationValue = "true"
 	departmentLabelKey    = "department"
 	engLabelValue         = "eng"
+
+	probeStillFailingMessage = "still failing"
 )
 
 var _ = Describe("ClusterProfile Predicates: SvelotsClusterPredicates", func() {
@@ -509,5 +511,101 @@ var _ = Describe("ClusterProfile Predicates: ClusterPredicates", func() {
 
 		result := clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
 		Expect(result).To(BeTrue())
+	})
+	It("ClusterPredicate reprocesses when v1Cluster RemoteConnectionProbe is restored", func() {
+		clusterPredicate := predicates.ClusterPredicate{Logger: logger}
+
+		oldCluster := cluster.DeepCopy()
+		oldCluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionFalse},
+		}
+		cluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionTrue},
+		}
+
+		result := clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeTrue())
+	})
+	It("ClusterPredicate does not reprocess when v1Cluster RemoteConnectionProbe goes false", func() {
+		clusterPredicate := predicates.ClusterPredicate{Logger: logger}
+
+		oldCluster := cluster.DeepCopy()
+		oldCluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionTrue},
+		}
+		cluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionFalse},
+		}
+
+		result := clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeFalse())
+	})
+	It("ClusterPredicate does not reprocess when v1Cluster RemoteConnectionProbe stays false", func() {
+		clusterPredicate := predicates.ClusterPredicate{Logger: logger}
+
+		oldCluster := cluster.DeepCopy()
+		oldCluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionFalse},
+		}
+		cluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionFalse, Message: probeStillFailingMessage},
+		}
+
+		result := clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeFalse())
+	})
+	It("ClusterSetPredicate reprocesses when v1Cluster RemoteConnectionProbe goes false", func() {
+		clusterPredicate := predicates.ClusterSetPredicate{ClusterPredicate: predicates.ClusterPredicate{Logger: logger}}
+
+		oldCluster := cluster.DeepCopy()
+		oldCluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionTrue},
+		}
+		cluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionFalse},
+		}
+
+		result := clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeTrue())
+
+		// Condition not present before
+		oldCluster.Status.Conditions = nil
+		result = clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeTrue())
+	})
+	It("ClusterSetPredicate also reprocesses when v1Cluster RemoteConnectionProbe is restored", func() {
+		clusterPredicate := predicates.ClusterSetPredicate{ClusterPredicate: predicates.ClusterPredicate{Logger: logger}}
+
+		oldCluster := cluster.DeepCopy()
+		oldCluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionFalse},
+		}
+		cluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionTrue},
+		}
+
+		result := clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeTrue())
+	})
+	It("ClusterSetPredicate does not reprocess when v1Cluster RemoteConnectionProbe does not change", func() {
+		clusterPredicate := predicates.ClusterSetPredicate{ClusterPredicate: predicates.ClusterPredicate{Logger: logger}}
+
+		oldCluster := cluster.DeepCopy()
+		oldCluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionFalse},
+		}
+		cluster.Status.Conditions = []metav1.Condition{
+			{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: metav1.ConditionFalse, Message: probeStillFailingMessage},
+		}
+
+		// False -> False
+		result := clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeFalse())
+
+		// True -> Unknown (neither is down)
+		oldCluster.Status.Conditions[0].Status = metav1.ConditionTrue
+		cluster.Status.Conditions[0].Status = metav1.ConditionUnknown
+		result = clusterPredicate.Update(event.TypedUpdateEvent[*clusterv1.Cluster]{ObjectNew: cluster, ObjectOld: oldCluster})
+		Expect(result).To(BeFalse())
 	})
 })

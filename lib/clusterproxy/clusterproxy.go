@@ -280,7 +280,8 @@ func IsClusterInPullMode(ctx context.Context, c client.Client, clusterNamespace,
 }
 
 // IsClusterReadyToBeConfigured returns true if cluster is ready to be configured.
-// A SveltosCluster whose connection is down is not ready to be configured.
+// A cluster whose connection is down (SveltosCluster ConnectionStatus, CAPI Cluster RemoteConnectionProbe)
+// is not ready to be configured.
 func IsClusterReadyToBeConfigured(
 	ctx context.Context, c client.Client, cluster *corev1.ObjectReference,
 	logger logr.Logger,
@@ -334,8 +335,12 @@ func isSveltosClusterConnectionDown(sveltosCluster *libsveltosv1beta1.SveltosClu
 }
 
 // isCAPIClusterReadyToBeConfigured checks whether Cluster:
-// - ControlPlaneInitialized condition is set to true on Cluster object or
-// - Status.ControlPlaneReady is set to true
+//   - ControlPlaneInitialized condition is set to true on Cluster object or
+//     Status.Initialization.ControlPlaneInitialized is set to true, and
+//   - the connection from the management cluster to it is not down.
+//
+// ControlPlaneInitialized is a one way signal and never reverts. RemoteConnectionProbe is
+// what tells whether the workload cluster API server can be reached.
 func isCAPIClusterReadyToBeConfigured(ctx context.Context, c client.Client,
 	cluster *corev1.ObjectReference, logger logr.Logger) (bool, error) {
 
@@ -346,7 +351,17 @@ func isCAPIClusterReadyToBeConfigured(ctx context.Context, c client.Client,
 		return false, err
 	}
 
-	return isCAPIClusterReady(capiCluster), nil
+	return isCAPIClusterReady(capiCluster) && !isCAPIClusterConnectionDown(capiCluster), nil
+}
+
+// isCAPIClusterConnectionDown returns true if the Cluster API controller reports it cannot reach the
+// workload cluster API server (RemoteConnectionProbe condition is false).
+// A missing condition (older Cluster API, or probe not run yet) or an unknown one is not down.
+// It is used only to decide whether a cluster can be configured, never to decide whether a cluster
+// matches (Cluster)Profiles: a cluster that cannot be reached for a while must keep matching, otherwise
+// its ClusterSummaries would be deleted and what was deployed withdrawn (see isSveltosClusterStatusReady).
+func isCAPIClusterConnectionDown(capiCluster *clusterv1.Cluster) bool {
+	return conditions.IsFalse(capiCluster, clusterv1.ClusterRemoteConnectionProbeCondition)
 }
 
 func isCAPIClusterReady(capiCluster *clusterv1.Cluster) bool {
