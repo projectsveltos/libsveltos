@@ -28,11 +28,6 @@ import (
 
 const (
 	unavailable = "unavailable"
-
-	// SkipOnCompleteOption, when set to true in Options.HandlerOptions, suppresses the
-	// CompletionCallback for that request (e.g. pull-mode staging jobs where handler
-	// completion only means the bundle was staged, not applied by the agent).
-	SkipOnCompleteOption = "skipOnComplete"
 )
 
 // CompletionEvent describes a finished deployer request whose result has been stored.
@@ -47,8 +42,11 @@ type CompletionEvent struct {
 }
 
 // CompletionCallback is invoked after a request finishes and its result has been stored.
-// Implementations must be fast and non-blocking (for example, a non-blocking send to a
-// buffered channel) so the worker goroutine can proceed to the next queued job without delay.
+// It runs for both deploy and cleanup requests (event.Cleanup == true) and on both success
+// and failure (event.Err != nil), so callers must handle all of those cases.
+// It is invoked without holding internal deployer locks and must be fast and non-blocking
+// (for example, a non-blocking send to a buffered channel) so the worker goroutine can
+// proceed to the next queued job without delay. Panics are recovered and logged.
 type CompletionCallback func(event CompletionEvent)
 
 type ResultStatus int64

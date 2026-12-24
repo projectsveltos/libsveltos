@@ -106,11 +106,11 @@ func (d *deployer) ClearInternalStruct() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.dirty = make([]string, 0)
+	d.dirtyParams = make(map[string]requestParams)
 	d.inProgress = make([]string, 0)
 	d.jobQueue = make([]requestParams, 0)
 	d.results = make(map[string]error)
 	d.features = make(map[string]bool)
-	d.onComplete = nil
 }
 
 func (d *deployer) GetResults() map[string]error {

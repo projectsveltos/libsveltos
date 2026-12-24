@@ -72,6 +72,7 @@ type responseParams struct {
 func (d *deployer) startWorkloadWorkers(ctx context.Context, numOfWorker int, logger logr.Logger) {
 	d.mu = &sync.Mutex{}
 	d.dirty = make([]string, 0)
+	d.dirtyParams = make(map[string]requestParams)
 	d.inProgress = make([]string, 0)
 	d.jobQueue = make([]requestParams, 0)
 	d.results = make(map[string]error)
@@ -173,6 +174,7 @@ func popNextJob(d *deployer, logger logr.Logger) *requestParams {
 		if d.dirty[i] == params.key {
 			l.V(logs.LogVerbose).Info("remove from dirty")
 			d.dirty = removeFromSlice(d.dirty, i)
+			delete(d.dirtyParams, params.key)
 			break
 		}
 	}
@@ -207,7 +209,7 @@ func processRequests(ctx context.Context, d *deployer, i int, logger logr.Logger
 		cleanup, err := getIsCleanupFromKey(params.key)
 		if err != nil {
 			cb := storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
-			invokeOnComplete(cb, ns, name, applicant, featureID, clusterType, cleanup, err)
+			invokeOnComplete(cb, l, ns, name, applicant, featureID, clusterType, cleanup, err)
 		} else {
 			l.Info(fmt.Sprintf("worker: %d processing request. cleanup: %t", id, cleanup))
 			start := time.Now()
@@ -216,7 +218,7 @@ func processRequests(ctx context.Context, d *deployer, i int, logger logr.Logger
 				ns, name, applicant, featureID, clusterType, params.handlerOptions,
 				l)
 			cb := storeResult(d, params.key, err, params.handlerOptions, params.handler, params.metric, logger)
-			invokeOnComplete(cb, ns, name, applicant, featureID, clusterType, cleanup, err)
+			invokeOnComplete(cb, l, ns, name, applicant, featureID, clusterType, cleanup, err)
 			elapsed := time.Since(start)
 			if params.metric != nil {
 				params.metric(elapsed, ns, name, featureID, clusterType, l)
@@ -225,12 +227,18 @@ func processRequests(ctx context.Context, d *deployer, i int, logger logr.Logger
 	}
 }
 
-func invokeOnComplete(cb CompletionCallback, ns, name, applicant, featureID string,
+func invokeOnComplete(cb CompletionCallback, logger logr.Logger, ns, name, applicant, featureID string,
 	clusterType sveltosv1beta1.ClusterType, cleanup bool, err error) {
 
 	if cb == nil {
 		return
 	}
+	// The callback is caller code running on a shared worker. A panic in it must not stop the worker.
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(fmt.Errorf("%v", r), "completion callback panicked")
+		}
+	}()
 	cb(CompletionEvent{
 		ClusterNamespace: ns,
 		ClusterName:      name,
@@ -240,14 +248,6 @@ func invokeOnComplete(cb CompletionCallback, ns, name, applicant, featureID stri
 		Cleanup:          cleanup,
 		Err:              err,
 	})
-}
-
-func skipOnComplete(o Options) bool {
-	if o.HandlerOptions == nil {
-		return false
-	}
-	skip, _ := o.HandlerOptions[SkipOnCompleteOption].(bool)
-	return skip
 }
 
 // doneProcessing does following:
@@ -286,13 +286,18 @@ func storeResult(d *deployer, key string, err error, handlerOptions Options,
 			continue
 		}
 		l.V(logs.LogVerbose).Info("add to jobQueue")
-		d.jobQueue = append(d.jobQueue,
-			requestParams{
+		nextParams, ok := d.dirtyParams[key]
+		if ok {
+			delete(d.dirtyParams, key)
+		} else {
+			nextParams = requestParams{
 				key:            d.dirty[i],
 				handler:        handler,
 				metric:         metricHandler,
 				handlerOptions: handlerOptions,
-			})
+			}
+		}
+		d.jobQueue = append(d.jobQueue, nextParams)
 		l.V(logs.LogVerbose).Info("remove from dirty")
 		d.dirty = removeFromSlice(d.dirty, i)
 		l.V(logs.LogDebug).Info("found in dirty. Ignore result")
@@ -302,10 +307,7 @@ func storeResult(d *deployer, key string, err error, handlerOptions Options,
 	}
 
 	d.results[key] = err
-	if skipOnComplete(handlerOptions) {
-		return nil
-	}
-	return d.onComplete
+	return handlerOptions.OnComplete
 }
 
 // getRequestStatus gets requests status.

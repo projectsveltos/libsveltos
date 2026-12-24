@@ -422,7 +422,7 @@ var _ = Describe("Worker", func() {
 		Eventually(exited, 500*time.Millisecond).Should(BeClosed())
 	})
 
-	It("invokes OnComplete after storing the result without holding locks", func() {
+	It("invokes Options.OnComplete after storing the result without holding locks", func() {
 		c := fake.NewClientBuilder().WithObjects(nil...).Build()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -437,21 +437,22 @@ var _ = Describe("Worker", func() {
 
 		events := make(chan deployer.CompletionEvent, 2)
 		resultStatusCh := make(chan deployer.ResultStatus, 2)
-		d.SetOnComplete(func(ev deployer.CompletionEvent) {
+		onComplete := func(ev deployer.CompletionEvent) {
 			// Calling GetResult inside the callback proves d.mu is not held and
 			// that the result is already stored before OnComplete fires.
 			res := d.GetResult(ctx, ev.ClusterNamespace, ev.ClusterName, ev.Applicant,
 				ev.FeatureID, ev.ClusterType, ev.Cleanup)
 			resultStatusCh <- res.ResultStatus
 			events <- ev
-		})
+		}
 
+		// Deploy request returning an error.
 		handlerErr := errors.New("boom")
 		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false,
 			func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
 				_ deployer.Options, _ logr.Logger) error {
 				return handlerErr
-			}, nil, deployer.Options{})).To(Succeed())
+			}, nil, deployer.Options{OnComplete: onComplete})).To(Succeed())
 
 		var ev deployer.CompletionEvent
 		Eventually(events, time.Second).Should(Receive(&ev))
@@ -463,9 +464,26 @@ var _ = Describe("Worker", func() {
 		Expect(ev.Cleanup).To(BeFalse())
 		Expect(ev.Err).To(MatchError(handlerErr))
 		Eventually(resultStatusCh, time.Second).Should(Receive(Equal(deployer.Failed)))
+
+		// Cleanup request succeeding.
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, true,
+			doNothingHandler, nil, deployer.Options{OnComplete: onComplete})).To(Succeed())
+
+		Eventually(events, time.Second).Should(Receive(&ev))
+		Expect(ev.Cleanup).To(BeTrue())
+		Expect(ev.Err).To(BeNil())
+		Eventually(resultStatusCh, time.Second).Should(Receive(Equal(deployer.Removed)))
+
+		// Nil OnComplete opts out without failing.
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false,
+			doNothingHandler, nil, deployer.Options{})).To(Succeed())
+		Eventually(func() deployer.ResultStatus {
+			return d.GetResult(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false).ResultStatus
+		}, time.Second, 10*time.Millisecond).Should(Equal(deployer.Deployed))
+		Consistently(events, 50*time.Millisecond, 10*time.Millisecond).ShouldNot(Receive())
 	})
 
-	It("suppresses OnComplete when SkipOnCompleteOption is set and on superseded dirty runs", func() {
+	It("uses the latest handler, options, and OnComplete when re-enqueued while in progress", func() {
 		c := fake.NewClientBuilder().WithObjects(nil...).Build()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -478,49 +496,84 @@ var _ = Describe("Worker", func() {
 		featureID := randomString()
 		Expect(d.RegisterFeatureID(featureID)).To(Succeed())
 
-		var cbCount atomic.Int32
-		d.SetOnComplete(func(_ deployer.CompletionEvent) {
-			cbCount.Add(1)
-		})
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var firstCbCount, secondCbCount, thirdCbCount atomic.Int32
+		seenOption := make(chan string, 2)
 
-		// SkipOnCompleteOption suppresses callback.
-		skipDone := make(chan struct{})
-		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false,
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
 			func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
 				_ deployer.Options, _ logr.Logger) error {
-				close(skipDone)
+				close(firstStarted)
+				<-releaseFirst
 				return nil
 			}, nil, deployer.Options{
-				HandlerOptions: map[string]any{deployer.SkipOnCompleteOption: true},
+				OnComplete: func(_ deployer.CompletionEvent) { firstCbCount.Add(1) },
 			})).To(Succeed())
-		Eventually(skipDone, time.Second).Should(BeClosed())
+		Eventually(firstStarted, time.Second).Should(BeClosed())
+
+		// Second request arrives while first is in progress (marks key dirty).
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
+			func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
+				_ deployer.Options, _ logr.Logger) error {
+				seenOption <- "second"
+				return nil
+			}, nil, deployer.Options{
+				OnComplete: func(_ deployer.CompletionEvent) { secondCbCount.Add(1) },
+			})).To(Succeed())
+
+		// Third request arrives while key is already dirty and supersedes the second.
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
+			func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
+				o deployer.Options, _ logr.Logger) error {
+				v, _ := o.HandlerOptions["version"].(string)
+				seenOption <- v
+				return nil
+			}, nil, deployer.Options{
+				HandlerOptions: map[string]any{"version": "third"},
+				OnComplete:     func(_ deployer.CompletionEvent) { thirdCbCount.Add(1) },
+			})).To(Succeed())
+
+		close(releaseFirst)
+
+		Eventually(seenOption, time.Second).Should(Receive(Equal("third")))
+		Eventually(thirdCbCount.Load, time.Second, 10*time.Millisecond).Should(Equal(int32(1)))
+		Consistently(func() int32 {
+			return firstCbCount.Load() + secondCbCount.Load()
+		}, 100*time.Millisecond, 20*time.Millisecond).Should(Equal(int32(0)))
+	})
+
+	It("recovers from a panicking OnComplete callback without stopping the worker", func() {
+		c := fake.NewClientBuilder().WithObjects(nil...).Build()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		logger := textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(1)))
+		d := deployer.NewTestDeployer(ctx, logger, c, 1)
+
+		ns := namespacePrefix + randomString()
+		name := randomString()
+		applicant := randomString()
+		featureID := randomString()
+		Expect(d.RegisterFeatureID(featureID)).To(Succeed())
+
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false,
+			doNothingHandler, nil, deployer.Options{
+				OnComplete: func(_ deployer.CompletionEvent) {
+					panic("callback boom")
+				},
+			})).To(Succeed())
 		Eventually(func() deployer.ResultStatus {
 			return d.GetResult(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, false).ResultStatus
 		}, time.Second, 10*time.Millisecond).Should(Equal(deployer.Deployed))
-		Expect(cbCount.Load()).To(Equal(int32(0)))
 
-		// Dirty re-queue must fire OnComplete only once (for the final run).
-		firstStarted := make(chan struct{})
-		releaseFirst := make(chan struct{})
-		var runs atomic.Int32
-		handler := func(_ context.Context, _ client.Client, _, _, _, _ string, _ sveltosv1beta1.ClusterType,
-			_ deployer.Options, _ logr.Logger) error {
-			if runs.Add(1) == 1 {
-				close(firstStarted)
-				<-releaseFirst
-			}
-			return nil
-		}
-
-		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
-			handler, nil, deployer.Options{})).To(Succeed())
-		Eventually(firstStarted, time.Second).Should(BeClosed())
-		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeCapi, false,
-			handler, nil, deployer.Options{})).To(Succeed())
-		close(releaseFirst)
-
-		Eventually(runs.Load, time.Second, 10*time.Millisecond).Should(Equal(int32(2)))
-		Eventually(cbCount.Load, time.Second, 10*time.Millisecond).Should(Equal(int32(1)))
-		Consistently(cbCount.Load, 100*time.Millisecond, 20*time.Millisecond).Should(Equal(int32(1)))
+		// The single worker must still be alive to run subsequent jobs.
+		nextCompleted := make(chan struct{})
+		Expect(d.Deploy(ctx, ns, name, applicant, featureID, sveltosv1beta1.ClusterTypeSveltos, true,
+			doNothingHandler, nil, deployer.Options{
+				OnComplete: func(_ deployer.CompletionEvent) {
+					close(nextCompleted)
+				},
+			})).To(Succeed())
+		Eventually(nextCompleted, time.Second).Should(BeClosed())
 	})
 })
