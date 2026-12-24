@@ -119,6 +119,13 @@ func (p ClusterPredicate) Update(obj event.TypedUpdateEvent[*clusterv1.Cluster])
 		return true
 	}
 
+	// A cluster whose connection is down is skipped (it cannot be configured). Reprocess as soon as
+	// the connection is restored.
+	if isCAPIConnectionDown(oldCluster) && !isCAPIConnectionDown(newCluster) {
+		log.V(logs.LogVerbose).Info("Cluster connection is not down anymore.")
+		return true
+	}
+
 	if oldCluster.Status.Phase != string(clusterv1.ClusterPhaseDeleting) &&
 		newCluster.Status.Phase == string(clusterv1.ClusterPhaseDeleting) {
 
@@ -130,6 +137,43 @@ func (p ClusterPredicate) Update(obj event.TypedUpdateEvent[*clusterv1.Cluster])
 	log.V(logs.LogVerbose).Info(
 		`Cluster did not match expected conditions.`)
 	return false
+}
+
+// ClusterSetPredicate predicates for CAPI Cluster used by (Cluster)Set controllers.
+// On top of what ClusterPredicate reacts to (including the connection being restored), a (Cluster)Set
+// must also react when the connection to a Cluster goes down (RemoteConnectionProbe becomes false):
+// a selected cluster which cannot be reached is replaced with another healthy one.
+// (Cluster)Profiles and ClusterSummaries must not react to it: a cluster whose connection is down keeps
+// matching its profiles, and the next reconciliation would find it still unreachable.
+type ClusterSetPredicate struct {
+	ClusterPredicate
+}
+
+func (p ClusterSetPredicate) Update(obj event.TypedUpdateEvent[*clusterv1.Cluster]) bool {
+	if p.ClusterPredicate.Update(obj) {
+		return true
+	}
+
+	newCluster := obj.ObjectNew
+	oldCluster := obj.ObjectOld
+	if oldCluster == nil || newCluster == nil {
+		return false
+	}
+
+	if !isCAPIConnectionDown(oldCluster) && isCAPIConnectionDown(newCluster) {
+		p.Logger.WithValues("predicate", "updateEvent",
+			"namespace", newCluster.Namespace, "cluster", newCluster.Name).
+			V(logs.LogVerbose).Info("Cluster connection is down.")
+		return true
+	}
+
+	return false
+}
+
+// isCAPIConnectionDown returns true if RemoteConnectionProbe is false. A missing or unknown
+// condition is not considered down.
+func isCAPIConnectionDown(cluster *clusterv1.Cluster) bool {
+	return conditions.IsFalse(cluster, clusterv1.ClusterRemoteConnectionProbeCondition)
 }
 
 func (p ClusterPredicate) Delete(obj event.TypedDeleteEvent[*clusterv1.Cluster]) bool {
