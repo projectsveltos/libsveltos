@@ -23,8 +23,11 @@ import (
 	. "github.com/onsi/gomega"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2/textlogger"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -102,6 +105,57 @@ var _ = Describe("Clean utils", func() {
 		err := c.Get(context.TODO(), types.NamespacedName{Namespace: depl.Namespace, Name: depl.Name}, currentDepl)
 		Expect(err).ToNot(BeNil())
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("UndeployStaleResource leaves a resource controlled by another object", func() {
+		profile := &unstructured.Unstructured{}
+		profile.SetAPIVersion("config.projectsveltos.io/v1beta1")
+		profile.SetKind("Profile")
+		profile.SetName(randomString())
+
+		namespace := randomString()
+		stale := func(owners ...metav1.OwnerReference) *corev1.Service {
+			return &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       namespace,
+					Name:            randomString(),
+					OwnerReferences: owners,
+					Annotations: map[string]string{
+						deployer.ReferenceKindAnnotation:      randomString(),
+						deployer.ReferenceNameAnnotation:      randomString(),
+						deployer.ReferenceNamespaceAnnotation: randomString(),
+						deployer.OwnerKind:                    profile.GetKind(),
+						deployer.OwnerName:                    profile.GetName(),
+					},
+				},
+			}
+		}
+		owner := metav1.OwnerReference{APIVersion: "rabbitmq.com/v1beta1", Kind: "RabbitmqCluster",
+			Name: randomString(), UID: types.UID(randomString())}
+		controller := owner
+		isController := true
+		controller.Controller = &isController
+
+		deployed := stale()
+		owned := stale(owner)
+		controlled := stale(controller)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deployed, owned, controlled).Build()
+
+		for _, svc := range []*corev1.Service{deployed, owned, controlled} {
+			Expect(addTypeInformationToObject(scheme, svc)).To(Succeed())
+			content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(svc)
+			Expect(err).To(BeNil())
+
+			_, err = deployer.UndeployStaleResource(context.TODO(), "", "", c, profile, false, false,
+				unstructured.Unstructured{Object: content}, map[string]libsveltosv1beta1.Resource{},
+				textlogger.NewLogger(textlogger.NewConfig()))
+			Expect(err).To(BeNil())
+		}
+
+		current := &corev1.ServiceList{}
+		Expect(c.List(context.TODO(), current, client.InNamespace(namespace))).To(Succeed())
+		Expect(len(current.Items)).To(Equal(1))
+		Expect(current.Items[0].Name).To(Equal(controlled.Name))
 	})
 
 	It("canDelete returns false when ClusterProfile is not referencing the policies anymore", func() {
