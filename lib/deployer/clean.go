@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -46,6 +47,12 @@ func UndeployStaleResource(ctx context.Context, skipAnnotationKey, skipAnnotatio
 		if !hasAnnotation(&r, skipAnnotationKey, skipAnnotationValue) {
 			return nil, nil
 		}
+	}
+
+	// An operator can copy the labels and annotations of a custom resource Sveltos deployed onto the
+	// objects it creates for it. Those are not deployed by Sveltos, and are deleted with their owner.
+	if metav1.GetControllerOf(&r) != nil {
+		return nil, nil
 	}
 
 	var resourceReport *libsveltosv1beta1.ResourceReport = nil
