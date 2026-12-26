@@ -20,6 +20,20 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+// SelectionPolicy defines how clusters are selected for the consumers of a (Cluster)Set.
+// +kubebuilder:validation:Enum=Pack;Spread
+type SelectionPolicy string
+
+const (
+	// SelectionPolicyPack minimizes the number of clusters used. The (Cluster)Set selects
+	// MaxReplicas clusters once and every consumer is deployed to those same clusters.
+	SelectionPolicyPack SelectionPolicy = "Pack"
+
+	// SelectionPolicySpread distributes consumers uniformly across all the healthy matching
+	// clusters. Each consumer gets MaxReplicas clusters, picking the least loaded ones first.
+	SelectionPolicySpread SelectionPolicy = "Spread"
+)
+
 type Spec struct {
 	// ClusterSelector identifies clusters to associate to
 	// +optional
@@ -31,5 +45,22 @@ type Spec struct {
 
 	// MaxReplicas specifies the maximum number of clusters to be selected
 	// from the pool matching the clusterSelector.
+	// When SelectionPolicy is Pack, it is the size of the single selection shared by all
+	// consumers. When SelectionPolicy is Spread, it is the number of clusters assigned to
+	// each consumer, picked from the whole pool.
 	MaxReplicas int `json:"maxReplicas,omitempty"`
+
+	// SelectionPolicy defines how clusters are selected for the consumers (ClusterProfiles,
+	// Profiles) referencing this (Cluster)Set.
+	// Pack (default) selects MaxReplicas clusters once: every consumer is deployed to the
+	// same clusters, so the fewest possible clusters are used.
+	// Spread distributes consumers uniformly across all the healthy matching clusters.
+	// A consumer keeps its clusters for as long as they are healthy and matching; nothing
+	// is rebalanced when a new cluster appears.
+	// EventTrigger can only reference a ClusterSet with the Pack policy.
+	// This field is immutable.
+	// +kubebuilder:default:=Pack
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="selectionPolicy is immutable"
+	// +optional
+	SelectionPolicy SelectionPolicy `json:"selectionPolicy,omitempty"`
 }
