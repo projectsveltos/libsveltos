@@ -54,6 +54,12 @@ func getDiscoveryCacheMaxAge() time.Duration {
 // clusterDiscoveryState tracks discovery freshness and coalesces concurrent
 // discovery refreshes for a single cached cluster.
 type clusterDiscoveryState struct {
+	// lookupMu keeps lookups from observing the window in which a refresh has
+	// invalidated the discovery cache but not yet re-warmed it. In that window
+	// client-go's DeferredDiscoveryRESTMapper sees a stale cache, resets it and
+	// fetches discovery on its own, outside the singleflight below. Lookups hold
+	// the read lock, a refresh holds the write lock.
+	lookupMu  sync.RWMutex
 	mu        sync.RWMutex
 	gen       uint64
 	refreshed time.Time
@@ -100,6 +106,9 @@ func refreshDiscovery(state *clusterDiscoveryState, dc discovery.CachedDiscovery
 			return nil, nil
 		}
 
+		state.lookupMu.Lock()
+		defer state.lookupMu.Unlock()
+
 		// mapper.Reset() also calls dc.Invalidate(); run it before warming dc so the
 		// freshly populated discovery cache is not immediately wiped again.
 		mapper.Reset()
@@ -111,6 +120,15 @@ func refreshDiscovery(state *clusterDiscoveryState, dc discovery.CachedDiscovery
 		return nil, nil
 	})
 	return err
+}
+
+// restMapping resolves gvk via mapper while no discovery refresh is in progress.
+func restMapping(mapper *restmapper.DeferredDiscoveryRESTMapper, state *clusterDiscoveryState,
+	gvk schema.GroupVersionKind) (*meta.RESTMapping, error) {
+
+	state.lookupMu.RLock()
+	defer state.lookupMu.RUnlock()
+	return mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 }
 
 // resolveRESTMapping resolves gvk via mapper, refreshing discovery when the cache
@@ -128,13 +146,13 @@ func resolveRESTMapping(mapper *restmapper.DeferredDiscoveryRESTMapper,
 		gen, _ = state.snapshot()
 	}
 
-	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	mapping, err := restMapping(mapper, state, gvk)
 	if err != nil && meta.IsNoMatchError(err) {
 		if err := refreshDiscovery(state, dc, mapper, gen); err != nil {
 			return nil, gen, err
 		}
 		gen, _ = state.snapshot()
-		mapping, err = mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		mapping, err = restMapping(mapper, state, gvk)
 	}
 	return mapping, gen, err
 }
