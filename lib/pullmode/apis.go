@@ -488,6 +488,8 @@ func GetRemoveStatus(ctx context.Context, c client.Client,
 // IsBeingProvisioned returns true if content is currently being or has been deployed.
 // A ConfigurationGroup is considered "being provisioned" when it's ready for processing
 // and the requestor hashes match, regardless of whether deployment is complete.
+// A Failed deployment status is reported as not being provisioned (the caller is expected to retry),
+// unless the agent has not yet observed the current generation: that status is then stale.
 func IsBeingProvisioned(ctx context.Context, c client.Client,
 	clusterNamespace, clusterName, requestorKind, requestorName, requestorFeature string,
 	logger logr.Logger) bool {
@@ -521,6 +523,18 @@ func IsBeingProvisioned(ctx context.Context, c client.Client,
 
 		logger.V(logs.LogInfo).Info("requestor hash mismatch - latest changes not yet processed")
 		return false
+	}
+
+	// The agent has not processed the current generation yet (same condition GetDeploymentStatus
+	// reports as a processing mismatch). Whatever DeploymentStatus holds, Failed included, comes from
+	// an earlier generation: the agent is working on the current one. Returning false here would make
+	// the caller update the ConfigurationGroup again, restarting the agent work over and over for as
+	// long as the agent takes longer than the caller's requeue interval.
+	if currentCG.Status.ObservedGeneration != 0 &&
+		currentCG.Status.ObservedGeneration != currentCG.Generation {
+
+		logger.V(logs.LogInfo).Info("generation mismatch - latest changes not yet processed")
+		return true
 	}
 
 	if currentCG.Status.DeploymentStatus != nil &&
