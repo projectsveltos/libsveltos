@@ -567,6 +567,85 @@ var _ = Describe("APIs for SveltosCluster instances in pullmode", func() {
 		Expect(isBeingProvisioned).To(BeTrue())
 	})
 
+	It("IsBeingProvisioned returns true when agent has not observed the current generation yet, even if status is Failed", func() {
+		clusterNamespace := randomString()
+		clusterName := randomString()
+		requestorKind := randomString()
+		requestorName := randomString()
+		requestorFeature := randomString()
+
+		createNamespace(clusterNamespace)
+
+		labels := pullmode.GetConfigurationGroupLabels(clusterName, requestorKind, requestorFeature)
+
+		requestorHash := []byte(randomString())
+		configurationGroup := &libsveltosv1beta1.ConfigurationGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: clusterNamespace,
+				Name:      randomString(),
+				Labels:    labels,
+				Annotations: map[string]string{
+					pullmode.RequestorNameAnnotationKey: requestorName,
+				},
+			},
+			Spec: libsveltosv1beta1.ConfigurationGroupSpec{
+				Action:        libsveltosv1beta1.ActionDeploy,
+				RequestorHash: requestorHash,
+				UpdatePhase:   libsveltosv1beta1.UpdatePhaseReady,
+			},
+		}
+
+		Expect(k8sClient.Create(context.TODO(), configurationGroup)).To(Succeed())
+		Expect(waitForObject(context.TODO(), k8sClient, configurationGroup)).To(Succeed())
+
+		currentConfigurationGroup := &libsveltosv1beta1.ConfigurationGroup{}
+		Expect(k8sClient.Get(context.TODO(), types.NamespacedName{Namespace: clusterNamespace, Name: configurationGroup.Name},
+			currentConfigurationGroup)).To(Succeed())
+
+		// The agent processed this generation and failed
+		deploymentStatus := libsveltosv1beta1.FeatureStatusFailed
+		failureMessage := randomString()
+		observedGeneration := currentConfigurationGroup.Generation
+		currentConfigurationGroup.Status = libsveltosv1beta1.ConfigurationGroupStatus{
+			DeploymentStatus:      &deploymentStatus,
+			FailureMessage:        &failureMessage,
+			ObservedRequestorHash: requestorHash,
+			ObservedGeneration:    observedGeneration,
+		}
+		Expect(k8sClient.Status().Update(context.TODO(), currentConfigurationGroup)).To(Succeed())
+
+		Eventually(func() bool {
+			return pullmode.IsBeingProvisioned(context.TODO(), k8sClient, clusterNamespace, clusterName,
+				requestorKind, requestorName, requestorFeature, logger)
+		}, time.Minute, time.Second).Should(BeFalse())
+
+		// The requestor updates the ConfigurationGroup again (generation changes, requestor hash does not)
+		// to have the agent retry. The agent has not processed the new generation yet, so the Failed status
+		// is the one of the previous generation: content is being provisioned and it must not be updated again.
+		Expect(k8sClient.Get(context.TODO(), types.NamespacedName{Namespace: clusterNamespace, Name: configurationGroup.Name},
+			currentConfigurationGroup)).To(Succeed())
+		currentConfigurationGroup.Spec.Tier = 5
+		Expect(k8sClient.Update(context.TODO(), currentConfigurationGroup)).To(Succeed())
+
+		Eventually(func() bool {
+			return pullmode.IsBeingProvisioned(context.TODO(), k8sClient, clusterNamespace, clusterName,
+				requestorKind, requestorName, requestorFeature, logger)
+		}, time.Minute, time.Second).Should(BeTrue())
+
+		Expect(k8sClient.Get(context.TODO(), types.NamespacedName{Namespace: clusterNamespace, Name: configurationGroup.Name},
+			currentConfigurationGroup)).To(Succeed())
+		Expect(currentConfigurationGroup.Generation).ToNot(Equal(observedGeneration))
+
+		// The agent processes the new generation and fails again: caller is told to retry
+		currentConfigurationGroup.Status.ObservedGeneration = currentConfigurationGroup.Generation
+		Expect(k8sClient.Status().Update(context.TODO(), currentConfigurationGroup)).To(Succeed())
+
+		Eventually(func() bool {
+			return pullmode.IsBeingProvisioned(context.TODO(), k8sClient, clusterNamespace, clusterName,
+				requestorKind, requestorName, requestorFeature, logger)
+		}, time.Minute, time.Second).Should(BeFalse())
+	})
+
 	It("IsBeingRemoved returns true when applier is proceeding withdrawing deployed resources", func() {
 		clusterNamespace := randomString()
 		clusterName := randomString()
