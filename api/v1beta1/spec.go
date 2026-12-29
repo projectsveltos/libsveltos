@@ -63,4 +63,15 @@ type Spec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="selectionPolicy is immutable"
 	// +optional
 	SelectionPolicy SelectionPolicy `json:"selectionPolicy,omitempty"`
+
+	// RestrictToAccessibleClusters, when set to true and the ServiceAccount labels
+	// (projectsveltos.io/serviceaccount-name and projectsveltos.io/serviceaccount-namespace) are set,
+	// makes Sveltos first find all the matching clusters, then discard the ones the ServiceAccount
+	// is not allowed to get (Kubernetes RBAC, evaluated in the management cluster).
+	// If the ServiceAccount labels are not set (or are empty), no cluster is selected.
+	// Changes to the permissions of the ServiceAccount are detected when the (Cluster)Set is
+	// periodically re-evaluated, not immediately.
+	// +kubebuilder:default:=false
+	// +optional
+	RestrictToAccessibleClusters bool `json:"restrictToAccessibleClusters,omitempty"`
 }
